@@ -1,0 +1,28 @@
+{
+  "_comment": "Merge into each developer's ~/.claude/settings.json (or a project's .claude/settings.local.json). Hooks run async so they never slow Claude Code down. Set TEAM_MEMORY_SHARE=team only for projects whose sessions you want to share with your project team.",
+  "env": {
+    "TEAM_MEMORY_DB": "\\\\fileserver\\team-memory\\team_memory.db",
+    "TEAM_MEMORY_DEVELOPER": "your-name",
+    "TEAM_MEMORY_SHARE": "private"
+  },
+  "hooks": {
+    "UserPromptSubmit": [
+      {"hooks": [{"type": "command", "command": "team-memory-collect", "async": true, "timeout": 30}]}
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|PowerShell|Edit|MultiEdit|Write|NotebookEdit",
+        "hooks": [{"type": "command", "command": "team-memory-collect", "async": true, "timeout": 30}]
+      }
+    ],
+    "PostToolUseFailure": [
+      {"hooks": [{"type": "command", "command": "team-memory-collect", "async": true, "timeout": 30}]}
+    ],
+    "Stop": [
+      {"hooks": [{"type": "command", "command": "team-memory-collect", "async": true, "timeout": 30}]}
+    ],
+    "SessionEnd": [
+      {"hooks": [{"type": "command", "command": "team-memory-collect", "async": true, "timeout": 60}]}
+    ]
+  }
+}

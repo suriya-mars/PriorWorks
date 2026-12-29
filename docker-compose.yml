@@ -1,0 +1,24 @@
+# Team Memory production storage: PostgreSQL 17 + pgvector (dev credentials, loopback only).
+#   docker compose up -d --wait db          (or: team-memory db-up)
+#   TEAM_MEMORY_DB=postgresql://team_memory:team_memory_dev@localhost:5433/team_memory
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    container_name: team-memory-db
+    environment:
+      POSTGRES_USER: ${TEAM_MEMORY_PG_USER:-team_memory}
+      POSTGRES_PASSWORD: ${TEAM_MEMORY_PG_PASSWORD:-team_memory_dev}
+      POSTGRES_DB: ${TEAM_MEMORY_PG_DB:-team_memory}
+    ports: ["127.0.0.1:${TEAM_MEMORY_PG_PORT:-5433}:5432"]     # loopback only: dev credentials never on the LAN
+    volumes:
+      - team_memory_pg:/var/lib/postgresql/data
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+    restart: unless-stopped
+volumes:
+  team_memory_pg:

@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "team-memory": {
+      "command": "${CLAUDE_PROJECT_DIR:-.}/.venv/Scripts/python.exe",
+      "args": ["-m", "team_memory.mcp_server"],
+      "env": {
+        "TEAM_MEMORY_DB": "${CLAUDE_PROJECT_DIR:-.}/demo/team_memory_demo.db",
+        "TEAM_MEMORY_DEVELOPER": "priya"
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+title = "team-memory"
+
+[extend]
+useDefault = true
+
+# These files plant fake tokens on purpose, to prove that redaction removes them.
+[[allowlists]]
+description = "synthetic secrets for redaction tests, evals and demo data"
+paths = [
+  '''^(?:/repo/)?tests/.*\.py$''',
+  '''^(?:/repo/)?evals/.*\.py$''',
+  '''^(?:/repo/)?src/team_memory/dummy_data\.py$''',
+]

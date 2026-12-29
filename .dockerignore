@@ -1,0 +1,7 @@
+# Allowlist: only what the image needs. Keeps .env files, demo data and .venv out of the build.
+*
+!pyproject.toml
+!README.md
+!src
+**/__pycache__
+**/*.egg-info

@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "team-memory"
+version = "0.1.0"
+description = "Shared, evidence-backed development memory for teams using Claude Code (MCP server + hook collector)."
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=1.2",
+]
+
+[project.optional-dependencies]
+llm = ["anthropic>=0.70"]
+dev = ["pytest>=8"]
+# PostgreSQL backend (store_pg). No `pgvector` package: vectors use the text-literal protocol (PLAN §9.6/§9.8).
+pg = ["psycopg[binary,pool]>=3.2"]
+# Observability (PLAN §10): Langfuse v5 SDK for the MCP server / CLI. The collector hook uses a stdlib OTLP tracer.
+obs = ["langfuse>=5.3,<6"]
+
+[project.scripts]
+team-memory = "team_memory.cli:main"
+team-memory-mcp = "team_memory.mcp_server:main"
+team-memory-collect = "team_memory.collector:entry"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E9", "F"]      # real errors only (syntax, undefined names, unused imports); no style rules
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["F401", "F403", "F405"]
+"evals/*" = ["F541"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-q"
