@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,14 +8,14 @@ version = "0.1.0"
 description = "Shared, evidence-backed development memory for teams using Claude Code (MCP server + hook collector)."
 requires-python = ">=3.11"
 dependencies = [
-    "mcp>=1.2",
+    "mcp>=2.4.1",
 ]
 
 [project.optional-dependencies]
-llm = ["anthropic>=0.70"]
-dev = ["pytest>=8"]
+llm = ["anthropic>=2.25.0"]
+dev = ["pytest>=9.2.0"]
 # PostgreSQL backend (store_pg). No `pgvector` package: vectors use the text-literal protocol (PLAN §9.6/§9.8).
-pg = ["psycopg[binary,pool]>=3.2"]
+pg = ["psycopg[binary,pool]>=3.3.11"]
 # Observability (PLAN §10): Langfuse v5 SDK for the MCP server / CLI. The collector hook uses a stdlib OTLP tracer.
 obs = ["langfuse>=5.3,<6"]
 
