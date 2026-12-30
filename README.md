@@ -1,6 +1,8 @@
-# Team Memory
+# PriorWorks
 
 Shared, evidence-backed development memory for teams using Claude Code (max 20 developers).
+
+The Python package, commands and MCP server are named `team-memory`, and the docs below call the tool Team Memory. Released under the [MIT License](LICENSE).
 
 Each developer's Claude Code activity is captured by hooks: prompts, commands, file edits, test runs, commits and errors. It is redacted, stored, and turned into *Development Decision Records* (DDRs). The team then queries it from inside Claude Code through an MCP server, for example: "How did Sunil implement JWT auth?", "Has anyone already solved the DB connection timeout?" or "Compare Rohit's and Sunil's auth approaches".
 
