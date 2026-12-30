@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from team_memory.redact import redact, redact_text
@@ -83,6 +85,17 @@ def test_prefixed_assignment_names_are_redacted(text):
     assert "hunter22x" not in out and "abcd1234xyz" not in out and "zz9yy8xx7" not in out
 
 
+def test_long_assignment_names_are_redacted():
+    name = "token_" + "very_long_name_" * 10
+    assert redact_text(f"{name}=hunter22x") == f"{name}=[REDACTED:secret]"
+
+
+@pytest.mark.parametrize("text", ["DB_https://u:Pa55word!@db/x", "-jane.doe@customer.com"])
+def test_glued_urls_and_emails_are_redacted(text):
+    out = redact_text(text)
+    assert "Pa55word!" not in out and "jane.doe" not in out
+
+
 GLUED_BENIGN = [
     "my_ghost_value = compute()",
     "task_skeleton and task-skeleton-generator-module-v2",
@@ -101,6 +114,27 @@ GLUED_BENIGN = [
 @pytest.mark.parametrize("text", GLUED_BENIGN)
 def test_glued_benign_untouched(text):
     assert redact_text(text) == text
+
+
+LONG = {
+    "hyphens": "alpha-beta-" * 20_000,
+    "dots": "a.b_c-" * 33_000,
+    "base64": "QWxhZGRpbjpvcGVu+/" * 11_000,
+    "keywords": "token-" * 33_000,
+    "spaces": "token" + " " * 200_000 + "x",
+    "urls": "a://b" * 40_000,
+    "ats": "a.b@" * 50_000,
+    "unfinished_jwts": "-eyJabcdefghij" * 14_000,
+    "unclosed_keys": "-----BEGIN PRIVATE KEY-----\nabc\n" * 6_000,
+}
+
+
+@pytest.mark.parametrize("name", LONG)
+def test_long_text_is_fast(name):
+    """Whole command outputs are redacted. Quadratic patterns took minutes on these (now milliseconds)."""
+    start = time.perf_counter()
+    redact(LONG[name])
+    assert time.perf_counter() - start < 5
 
 
 def test_empty():

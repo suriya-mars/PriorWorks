@@ -4,7 +4,8 @@ Install on each developer machine as async hooks (see install/collector-hooks.js
 UserPromptSubmit, PostToolUse, PostToolUseFailure, Stop, SessionEnd -> `python -m team_memory.collector`
 
 Rules:
-* Everything is redacted before it is stored.
+* Everything is redacted before it is stored, and redacted before it is shortened: clipping first could
+  cut a secret in half and leave a piece that no pattern recognises.
 * The hook never disrupts the developer: `main()` always exits 0 and logs errors to stderr.
 * Sharing is explicit: sessions default to TEAM_MEMORY_SHARE (private unless the developer opts in).
 * Commands are classified: test runs and git commits become their own event types, and
@@ -25,10 +26,11 @@ from typing import Any, Iterable
 
 from . import config, observability
 from .models import Event, EventType, Session, Status, utcnow
-from .redact import redact
+from .redact import redact, redact_text
 from .store import StoreAPI, TeamFullError, open_store
 
 MAX_CONTENT = 4000
+MAX_EDIT_CONTENT = 1500
 
 TEST_COMMAND = re.compile(
     r"(?:^|[\s;&|(])(?:python\s+-m\s+)?(?:pytest|py\.test|jest|vitest|mocha|go\s+test|cargo\s+test|"
@@ -86,14 +88,15 @@ def classify_command(command: str, output: str, failed: bool) -> tuple[str, str,
 
 
 def _edit_summary(tool: str, tool_input: dict[str, Any]) -> str:
+    """The full edit text; the caller redacts it and then clips it."""
     if tool == "Write":
-        return _clip(tool_input.get("content", ""), 1500)
+        return tool_input.get("content", "")
     if tool == "MultiEdit":
         parts = [f"- {e.get('old_string', '')}\n+ {e.get('new_string', '')}" for e in tool_input.get("edits", [])]
-        return _clip("\n".join(parts), 1500)
+        return "\n".join(parts)
     if tool == "NotebookEdit":
-        return _clip(tool_input.get("new_source", ""), 1500)
-    return _clip(f"- {tool_input.get('old_string', '')}\n+ {tool_input.get('new_string', '')}", 1500)
+        return tool_input.get("new_source", "")
+    return f"- {tool_input.get('old_string', '')}\n+ {tool_input.get('new_string', '')}"
 
 
 def _last_assistant_from_transcript(path: str | None) -> str:
@@ -161,7 +164,7 @@ class Collector:
         if self.store.get_session(sid) is None:
             _timed(obs, self.store.upsert_session, Session(
                 id=sid, developer_id=developer, project=project, started_at=ts, share=share,
-                transcript_path=payload.get("transcript_path"),
+                transcript_path=redact_text(payload.get("transcript_path")) or None,
             ))
         return True
 
@@ -236,13 +239,18 @@ class Collector:
             content = redact(fields.pop("content", "") or "")
             raw_command = fields.pop("command", None)
             command = redact(raw_command) if raw_command else None
+            raw_path = fields.pop("file_path", None)
+            path = redact(raw_path) if raw_path else None
+            clip = fields.pop("clip", None)
             meta = fields.pop("meta", {})
-            kinds = content.kinds + (command.kinds if command else [])
+            kinds = content.kinds + (command.kinds if command else []) + (path.kinds if path else [])
             if kinds:
                 meta["redactions"] = sorted(set(kinds))
             ev = Event(
                 session_id=session.id, developer_id=developer, project=project, type=etype, ts=ts,
-                content=content.text, command=command.text if command else None, meta=meta, **fields,
+                content=_clip(content.text, clip) if clip else content.text,
+                command=command.text if command else None, file_path=path.text if path else None,
+                meta=meta, **fields,
             )
             if etype == EventType.ASSISTANT and self._duplicate_assistant(session.id, ev.content):
                 if obs is not None:
@@ -266,13 +274,14 @@ class Collector:
 
     @staticmethod
     def _to_events(p: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+        """Raw drafts: NOT redacted and NOT clipped. `clip` is the length to cut to after redaction."""
         name = p.get("hook_event_name")
         cwd = p.get("cwd")
         if name == "UserPromptSubmit":
             return [(EventType.PROMPT, {"content": p.get("prompt", "")})]
         if name in ("Stop", "SubagentStop"):
             text = p.get("last_assistant_message") or _last_assistant_from_transcript(p.get("transcript_path"))
-            return [(EventType.ASSISTANT, {"content": _clip(text)})] if text.strip() else []
+            return [(EventType.ASSISTANT, {"content": text, "clip": MAX_CONTENT})] if text.strip() else []
         if name == "SessionEnd":
             return [(EventType.SESSION_END, {"content": p.get("reason", ""), "meta": {"reason": p.get("reason")}})]
         if name not in ("PostToolUse", "PostToolUseFailure"):
@@ -292,16 +301,17 @@ class Collector:
                 else:
                     output = str(resp)
             etype, status, meta = classify_command(command, output, failed)
-            return [(etype, {"content": _clip(output), "command": command, "tool": tool, "status": status,
-                             "meta": meta})]
+            return [(etype, {"content": output, "clip": MAX_CONTENT, "command": command, "tool": tool,
+                             "status": status, "meta": meta})]
         if tool in EDIT_TOOLS:
             path = tool_input.get("file_path") or tool_input.get("notebook_path")
             return [(EventType.FILE_EDIT, {
-                "content": _edit_summary(tool, tool_input), "tool": tool, "file_path": _relpath(path, cwd),
+                "content": _edit_summary(tool, tool_input), "clip": MAX_EDIT_CONTENT, "tool": tool,
+                "file_path": _relpath(path, cwd),
                 "status": Status.FAILED if failed else Status.OK,
             })]
         if failed:
-            return [(EventType.ERROR, {"content": _clip(str(p.get("error", ""))), "tool": tool,
+            return [(EventType.ERROR, {"content": str(p.get("error", "")), "clip": MAX_CONTENT, "tool": tool,
                                        "status": Status.FAILED})]
         return []  # reads, searches, etc. are noise for team memory
 
