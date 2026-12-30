@@ -2,7 +2,7 @@
 #   docker run --rm team-memory --help
 #   docker run --rm -e LANGFUSE_BASE_URL=... -e LANGFUSE_PUBLIC_KEY=... -e LANGFUSE_SECRET_KEY=... team-memory obs-purge
 #   docker run --rm -i --entrypoint team-memory-mcp -e TEAM_MEMORY_DB=postgresql://... -e TEAM_MEMORY_DEVELOPER=... team-memory
-FROM python:3.14-slim
+FROM python:3.15-slim
 WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
