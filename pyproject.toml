@@ -9,6 +9,7 @@ description = "Shared, evidence-backed development memory for teams using Claude
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=2.4.1",
+    "tzdata; sys_platform == 'win32'",  # Windows has no time zone database of its own (TEAM_MEMORY_TIMEZONE)
 ]
 
 [project.optional-dependencies]

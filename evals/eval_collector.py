@@ -8,13 +8,21 @@ commit_hash_recall    commits whose hash was parsed                            (
 clip_boundary_leaks   probes where a secret placed across the point where long text
                       is shortened left a readable piece in the stored event   (0)
 path_secret_leaks     secrets in an edited file's path that were stored        (0)
+main_summary_ok       real hook entry point (`main()`), rich sessions: every Stop leaves a live
+                      summary, SessionEnd a final one, always exit code 0       (1.0)
 """
 
 from __future__ import annotations
 
+import io
+import json
+import os
+import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
+from team_memory import collector as collector_module
 from team_memory import dummy_data
 from team_memory.collector import (COMMIT_COMMAND, MAX_CONTENT, MAX_EDIT_CONTENT, TEST_COMMAND, handle_hook,
                                    load_dummy_sessions)
@@ -30,6 +38,7 @@ THRESHOLDS = {
     "commit_hash_recall": (">=", 1.0),
     "clip_boundary_leaks": ("==", 0),
     "path_secret_leaks": ("==", 0),
+    "main_summary_ok": (">=", 1.0),
 }
 
 PIECE = 10  # a stored run of this many characters of a secret counts as a leak
@@ -92,6 +101,30 @@ def _boundary_probes(store: Store) -> tuple[int, int, int]:
     return probes, clip_leaks, path_leaks
 
 
+def _main_summaries(tmp: str, failures: list[str]) -> float:
+    db = Path(tmp) / "main.db"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TEAM_MEMORY_LLM_")}
+    checks = ok = 0
+    with Store(db) as store:
+        for s in dummy_data.rich_sessions():
+            env.update(TEAM_MEMORY_DB=str(db), TEAM_MEMORY_DEVELOPER=s.developer, TEAM_MEMORY_PROJECT=s.project,
+                       TEAM_MEMORY_SHARE=s.share)
+            for p in s.payloads:
+                with mock.patch.dict(os.environ, env, clear=True), \
+                        mock.patch.object(sys, "stdin", io.StringIO(json.dumps(p))):
+                    code = collector_module.main()
+                hook = p["hook_event_name"]
+                good = code == 0
+                if hook in ("Stop", "SessionEnd"):
+                    rec, last = store.get_decision(s.session_id), store.last_event(s.session_id)
+                    good = good and rec is not None and rec.live is (hook == "Stop") and rec.through_seq == last.seq
+                checks += 1
+                ok += good
+                if not good:
+                    failures.append(f"{s.session_id} {hook}: exit {code}, summary missing or outdated")
+    return ok / checks
+
+
 def run() -> dict:
     failures: list[str] = []
     sessions = dummy_data.build_sessions()
@@ -131,6 +164,7 @@ def run() -> dict:
         raw = db.read_bytes() + (db.with_suffix(".db-wal").read_bytes() if db.with_suffix(".db-wal").exists() else b"")
         leaks = [s for s in dummy_data.PLANTED_SECRETS if s.encode() in raw]
         failures += [f"secret stored: {s[:10]}..." for s in leaks]
+        main_ok = _main_summaries(tmp, failures)
     return {
         "capture_rate": captured / expected_total,
         "type_accuracy": type_ok / expected_total,
@@ -139,6 +173,7 @@ def run() -> dict:
         "commit_hash_recall": commits_ok / commits_total if commits_total else 0.0,
         "clip_boundary_leaks": clip_leaks,
         "path_secret_leaks": path_leaks,
+        "main_summary_ok": main_ok,
         "clip_boundary_probes": probes,
         "events_expected": expected_total,
         "failures": failures,

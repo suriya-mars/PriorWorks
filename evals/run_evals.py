@@ -28,6 +28,9 @@ from pathlib import Path
 
 # Evals never send dummy data to a live Langfuse (PLAN §10.8); eval_observability installs its own tracers.
 os.environ["TEAM_MEMORY_TRACING"] = "off"
+# ... never spend money, and do not depend on the machine's own settings
+for _name in [k for k in os.environ if k.startswith("TEAM_MEMORY_LLM_") or k == "TEAM_MEMORY_TIMEZONE"]:
+    del os.environ[_name]
 
 ROOT = Path(__file__).resolve().parent.parent
 REPORTS = ROOT / "reports"

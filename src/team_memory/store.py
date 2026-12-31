@@ -25,7 +25,7 @@ from array import array
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Protocol, Self, Sequence
+from typing import Any, Callable, Iterable, Iterator, Protocol, Self, Sequence
 
 from . import config
 from .models import DecisionRecord, Developer, Event, Session, utcnow
@@ -176,6 +176,26 @@ def is_pg_url(value: str | os.PathLike | None) -> bool:
     return str(value).strip().lower().startswith(("postgresql://", "postgres://"))
 
 
+def llm_spend_key(month: str) -> str:
+    """schema_meta key of one month's spend; month must be YYYY-MM."""
+    if not isinstance(month, str) or not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
+        raise ValueError(f"month must be YYYY-MM, got {month!r}")
+    return f"llm_spend:{month}"
+
+
+def check_usd(usd: float) -> float:
+    value = float(usd)
+    if not math.isfinite(value):
+        raise ValueError(f"usd must be a finite number, got {usd!r}")
+    return value
+
+
+# upsert_decision(record, resolve): `resolve(stored or None)` runs inside the write transaction, with the
+# session's decision locked, and returns the record to write, or None to keep the stored one. Async hooks
+# finish out of order, so "is mine newer?" must be decided under the same lock as the write.
+ResolveDecision = Callable[["DecisionRecord | None"], "DecisionRecord | None"]
+
+
 # ------------------------------------------------------------------------------ the API
 class StoreAPI(Protocol):
     """Public API shared by `Store` (SQLite) and `store_pg.PgStore` (Postgres).
@@ -226,12 +246,12 @@ class StoreAPI(Protocol):
     def query_events(self, requester: str, developer_id: str | None = None, project: str | None = None,
                      types: Iterable[str] | None = None, since: str | None = None, until: str | None = None,
                      session_id: str | None = None, file_path: str | None = None,
-                     limit: int = 100) -> list[Event]: ...
+                     limit: int = 100, latest: bool = False) -> list[Event]: ...
     def search_events(self, requester: str, terms: Sequence[str], developer_id: str | None = None,
                       limit: int = 20) -> list[tuple[Event, float]]: ...
 
     # decisions
-    def upsert_decision(self, record: DecisionRecord) -> DecisionRecord: ...
+    def upsert_decision(self, record: DecisionRecord, resolve: ResolveDecision | None = None) -> DecisionRecord: ...
     def get_decision(self, session_id: str) -> DecisionRecord | None: ...
     def list_decisions(self, requester: str, developer_id: str | None = None,
                        project: str | None = None) -> list[DecisionRecord]: ...
@@ -242,6 +262,10 @@ class StoreAPI(Protocol):
     def all_session_ids(self) -> list[str]: ...
     def index_counts(self) -> dict[str, int]: ...
     def stats(self) -> dict[str, int]: ...
+
+    # team-wide spend on optional Claude summaries; month = "YYYY-MM" (UTC)
+    def llm_spend(self, month: str) -> float: ...
+    def add_llm_spend(self, month: str, usd: float) -> float: ...
 
     # vectors
     def set_decision_embedding(self, decision_id: int, vector: Sequence[float], model: str | None = None) -> None: ...
@@ -709,7 +733,9 @@ class Store:
         session_id: str | None = None,
         file_path: str | None = None,
         limit: int = 100,
+        latest: bool = False,
     ) -> list[Event]:
+        """Visible events, oldest first. With `latest`, `limit` keeps the newest ones instead of the oldest."""
         sql = f"SELECT e.* FROM events e JOIN sessions s ON s.id = e.session_id WHERE {self.visible_sql()}"
         params: dict[str, Any] = {"requester": requester, "limit": limit}
         if developer_id:
@@ -734,8 +760,10 @@ class Store:
         if file_path:
             sql += " AND REPLACE(e.file_path, '\\', '/') LIKE :fp"
             params["fp"] = "%" + sanitize_text(file_path).replace("\\", "/")
-        sql += " ORDER BY e.ts, e.session_id, e.seq LIMIT :limit"
-        return [_row_to_event(r) for r in self._all(sql, params)]
+        d = " DESC" if latest else ""
+        sql += f" ORDER BY e.ts{d}, e.session_id{d}, e.seq{d} LIMIT :limit"
+        rows = self._all(sql, params)
+        return [_row_to_event(r) for r in (reversed(rows) if latest else rows)]
 
     def search_events(self, requester: str, terms: Sequence[str], developer_id: str | None = None,
                       limit: int = 20) -> list[tuple[Event, float]]:
@@ -756,10 +784,16 @@ class Store:
         return [(_row_to_event(r), r["score"]) for r in self._all(sql, params)]
 
     # -------------------------------------------------------------- decisions
-    def upsert_decision(self, record: DecisionRecord) -> DecisionRecord:
-        data, search_text = clean_decision(record)
-        payload = json.dumps(data)
+    def upsert_decision(self, record: DecisionRecord, resolve: ResolveDecision | None = None) -> DecisionRecord:
         with self.tx() as c:
+            if resolve is not None:
+                stored = self.get_decision(record.session_id)
+                chosen = resolve(stored)
+                if chosen is None:
+                    return stored if stored is not None else record
+                record = chosen
+            data, search_text = clean_decision(record)
+            payload = json.dumps(data)
             old = c.execute("SELECT id, data FROM decisions WHERE session_id = ?", (record.session_id,)).fetchone()
             if old:
                 stale = DecisionRecord.from_dict(json.loads(old["data"])).search_text() != search_text
@@ -840,6 +874,22 @@ class Store:
             "events": q("SELECT COUNT(*) FROM events"),
             "decisions": q("SELECT COUNT(*) FROM decisions"),
         }
+
+    # -------------------------------------------------------------- llm spend
+    def llm_spend(self, month: str) -> float:
+        row = self._one("SELECT value FROM schema_meta WHERE key = ?", (llm_spend_key(month),))
+        return float(row["value"]) if row else 0.0
+
+    def add_llm_spend(self, month: str, usd: float) -> float:
+        """Atomically add `usd` (negative to settle a reservation); returns the new total, never below 0."""
+        params = {"k": llm_spend_key(month), "u": check_usd(usd)}
+        with self.tx() as c:
+            row = c.execute(
+                "INSERT INTO schema_meta (key, value) VALUES (:k, printf('%.10f', max(0.0, :u))) "
+                "ON CONFLICT(key) DO UPDATE SET "
+                "value = printf('%.10f', max(0.0, CAST(schema_meta.value AS REAL) + :u)) RETURNING value",
+                params).fetchall()[0]
+        return float(row["value"])
 
     # ---------------------------------------------------------------- vectors
     def set_decision_embedding(self, decision_id: int, vector: Sequence[float], model: str | None = None) -> None:

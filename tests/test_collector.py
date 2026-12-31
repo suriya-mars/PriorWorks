@@ -179,3 +179,61 @@ def test_each_handle_call_is_one_collector_hook_root(store):
     assert last.metadata["duplicates_skipped"] == 1 and last.metadata["events_written"] == 0
     assert rec.roots("collector.hook")[1].metadata["events_written"] == 1
     assert collector.draft_count(payloads[1]) == 1 and collector.draft_count(payloads[2]) == 0
+
+
+# ---------------------------------------------------------------- live summaries (PLAN 11.4)
+def _main(monkeypatch, **payload):
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({**BASE, **payload})))
+    return collector.main()
+
+
+@pytest.fixture
+def main_db(monkeypatch, tmp_path):
+    from team_memory.store import Store
+
+    monkeypatch.setenv("TEAM_MEMORY_DB", str(tmp_path / "m.db"))
+    monkeypatch.setenv("TEAM_MEMORY_DEVELOPER", "rohit")
+    monkeypatch.delenv("TEAM_MEMORY_LLM_API_KEY", raising=False)
+    with Store(tmp_path / "m.db") as s:
+        yield s
+
+
+def test_main_refreshes_the_summary_on_stop_and_session_end(monkeypatch, main_db):
+    _main(monkeypatch, hook_event_name="UserPromptSubmit", prompt="Why is the query slow?")
+    assert main_db.get_decision("s1") is None
+    _main(monkeypatch, hook_event_name="Stop", last_assistant_message="I'll add an index.")
+    rec = main_db.get_decision("s1")
+    assert (rec.live, rec.through_seq, rec.problem) == (True, 2, "Why is the query slow?")
+    _main(monkeypatch, hook_event_name="PostToolUse", tool_name="Edit",
+          tool_input={"file_path": "a.py", "old_string": "a", "new_string": "b"})
+    assert main_db.get_decision("s1").through_seq == 2  # only replies refresh it
+    _main(monkeypatch, hook_event_name="SessionEnd", reason="exit")
+    rec = main_db.get_decision("s1")
+    assert (rec.live, rec.through_seq, rec.files) == (False, 4, ["a.py"])
+
+
+@pytest.mark.parametrize("hook", ["Stop", "SessionEnd"])
+def test_summary_failure_keeps_events_and_exit_code(monkeypatch, main_db, capsys, hook):
+    from team_memory import extractor
+
+    def boom(*a, **k):
+        raise RuntimeError("summary broke")
+
+    monkeypatch.setattr(extractor, "refresh_summary", boom)
+    assert _main(monkeypatch, hook_event_name=hook, last_assistant_message="Done.", reason="exit") == 0
+    assert len(main_db.get_events("s1")) == 1
+    out = capsys.readouterr()
+    assert out.out == "" and "summary broke" in out.err
+
+
+def test_stop_never_calls_the_llm(monkeypatch, main_db):
+    from team_memory import extractor
+
+    calls = []
+    monkeypatch.setenv("TEAM_MEMORY_LLM_API_KEY", "fake-key")
+    monkeypatch.setattr(extractor, "llm_extract", lambda s, e, **k: calls.append(1) or extractor.heuristic_extract(s, e))
+    _main(monkeypatch, hook_event_name="UserPromptSubmit", prompt="Fix it")
+    _main(monkeypatch, hook_event_name="Stop", last_assistant_message="Done.")
+    assert calls == []
+    _main(monkeypatch, hook_event_name="SessionEnd", reason="exit")
+    assert calls == [1]

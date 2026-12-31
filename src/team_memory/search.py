@@ -37,6 +37,13 @@ session that matches the technical terms, while unmatched domain words keep full
 (and both sides of a comparison) get the full verification sentence; secondary sessions are
 listed with their bare level, so a weakly-verified primary is never accompanied by the words
 "verified by passing tests".
+
+Running sessions (PLAN §11.5): a visible session without a stored record gets a rules-only record built on
+the fly from its events (never stored), so "nothing found" means that nothing matches. A record with
+``live=True`` is labelled as in progress wherever it is shown. Long records and activity lists are capped
+in the answer text, always saying how much is not shown.
+
+Days and displayed times are in the team's time zone (TEAM_MEMORY_TIMEZONE, PLAN §11.8); JSON data stays in UTC.
 """
 
 from __future__ import annotations
@@ -46,14 +53,15 @@ import inspect
 import math
 import re
 import zlib
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable
 
-from . import observability
-from .models import DecisionRecord, Developer, Event, EventType, Status, Verification
+from . import config, dates, observability
+from .extractor import heuristic_extract
+from .models import DecisionRecord, Developer, Event, EventType, Outcome, Session, Status, Verification
 from .redact import redact
-from .store import StoreAPI
+from .store import StoreAPI, to_utc_iso
 
 # ----------------------------------------------------------------------------- text utils
 _WORD_RE = re.compile(r"[a-z0-9]+(?:_[a-z0-9]+)*")
@@ -295,6 +303,42 @@ def cite(session_id: str, seqs: Iterable[int] | None = None, limit: int = 4) -> 
     return " ".join(f"[session:{session_id} #{s}]" for s in seqs)
 
 
+# Caps of one answer (PLAN §11.5). A record over MAX_ATTEMPTS shows the first 2, the last succeeded and the last 5.
+MAX_ATTEMPTS = 8
+MAX_ATTEMPT_FILES = 5
+MAX_FILES = 15
+MAX_COMMITS = 10
+ACTIVITY_LISTED = 60     # newest events listed in an activity answer
+ACTIVITY_FETCHED = 500   # newest events read for it
+STALE_AFTER = timedelta(hours=24)
+
+
+def pick_attempts(outcomes: list[str]) -> list[int]:
+    """Indexes of the attempts to show, in order (all of them up to MAX_ATTEMPTS)."""
+    n = len(outcomes)
+    if n <= MAX_ATTEMPTS:
+        return list(range(n))
+    keep = {0, 1, *range(n - 5, n)}
+    keep.update([i for i, o in enumerate(outcomes) if o == Outcome.SUCCEEDED][-1:])
+    return sorted(keep)
+
+
+def _more(total: int, limit: int) -> str:
+    return f", +{total - limit} more" if total > limit else ""
+
+
+def _commit_list(commits: list[str]) -> str:
+    """The newest MAX_COMMITS commits (the last ones carry the current state of the work)."""
+    return ", ".join(commits[-MAX_COMMITS:]) + _more(len(commits), MAX_COMMITS)
+
+
+def _age(delta: timedelta) -> str:
+    minutes = max(int(delta.total_seconds() // 60), 0)
+    if minutes < 60:
+        return f"{minutes} min"
+    return f"{minutes // 60} h" if minutes < 48 * 60 else f"{minutes // (24 * 60)} days"
+
+
 _VERIFICATION_TEXT = {
     Verification.TEST_VERIFIED: "verified by passing tests (not committed)",
     Verification.EXECUTED: "applied (a command ran successfully) but not verified by tests",
@@ -319,7 +363,7 @@ def verification_text(level: str, commits: list[str] | None = None, changed: boo
     The flags must come from events (see `evidence_verification_text`), never from text claims.
     """
     if level == Verification.COMMITTED:
-        hashes = ", ".join(commits or []) or "unknown"
+        hashes = _commit_list(commits or []) or "unknown"
         return f"verified by passing tests and committed (commit {hashes})"
     if level == Verification.NONE and changed:
         return NONE_CHANGED_TESTS_FAILED if tests_failed else NONE_CHANGED_NO_TEST
@@ -407,6 +451,10 @@ _PATHCHARS_RE = re.compile(r"[\w./\\-]+")
 
 
 # ------------------------------------------------------------------------------ results
+def _in_progress(rec: DecisionRecord | None) -> str:
+    return " (in progress)" if rec is not None and rec.live else ""
+
+
 @dataclass
 class Hit:
     session_id: str
@@ -506,10 +554,12 @@ class SearchEngine:
     def __init__(self, store: StoreAPI, now: datetime | None = None):
         self.store = store
         self._now = now
+        self.tz = config.team_timezone()
         self._version: tuple | None = None
         self._event_tokens: dict[str, set[str]] = {}
         self._text_tokens: dict[str, set[str]] = {}
         self._vectors: dict[str, dict[int, float]] = {}
+        self._built: dict[str, DecisionRecord] = {}  # on-the-fly records; read only after a visibility check
 
     # ---------------------------------------------------------------- basics
     @property
@@ -522,6 +572,7 @@ class SearchEngine:
         if version != self._version:
             self._version = version
             self._event_tokens.clear()
+            self._built.clear()
             if len(self._text_tokens) > 5000:
                 self._text_tokens.clear()
                 self._vectors.clear()
@@ -538,9 +589,46 @@ class SearchEngine:
         return dev.name if dev else dev_id
 
     def _decision_for(self, requester: str, session_id: str) -> DecisionRecord | None:
+        """The stored record, or one built on the fly, of a session the requester may view."""
         if not self.store.can_view(requester, session_id):
             return None
-        return self.store.get_decision(session_id)
+        rec = self.store.get_decision(session_id)
+        if rec is not None:
+            return rec
+        session = self.store.get_session(session_id)
+        if session is None:
+            return None
+        self._refresh_cache()
+        return self._build_record(requester, session)
+
+    def _build_record(self, requester: str, session: Session) -> DecisionRecord | None:
+        """Rules-only record of a *visible* session that has no stored one yet. Never stored."""
+        rec = self._built.get(session.id)
+        if rec is None:
+            events = self._events_for(requester, session.id)  # visibility-checked
+            if not events:
+                return None
+            rec = self._built[session.id] = heuristic_extract(session, events)
+        return replace(rec, live=session.ended_at is None)
+
+    def last_update(self, requester: str, rec: DecisionRecord) -> str:
+        """When the session last recorded anything (UTC ISO); the record's own time if it has no events."""
+        last = self.store.last_event(rec.session_id) if self.store.can_view(requester, rec.session_id) else None
+        return to_utc_iso(last.ts if last else rec.created_at) or ""
+
+    def _update_age(self, requester: str, rec: DecisionRecord) -> tuple[datetime, timedelta]:
+        when = datetime.fromisoformat(self.last_update(requester, rec))
+        now = self.now if self.now.tzinfo else self.now.replace(tzinfo=timezone.utc)
+        return when, now - when
+
+    def _working_now(self, requester: str, rec: DecisionRecord) -> bool:
+        return rec.live and self._update_age(requester, rec)[1] <= STALE_AFTER
+
+    def _status_line(self, requester: str, rec: DecisionRecord) -> str:
+        when, age = self._update_age(requester, rec)
+        state = "still in progress," if age <= STALE_AFTER else "session was never closed;"
+        return (f"- Status: {state} last update {when.astimezone(self.tz):%Y-%m-%d %H:%M} {self.tz} ({_age(age)} ago); "
+                "this can still change")
 
     def _events_for(self, requester: str, session_id: str) -> list[Event]:
         if not self.store.can_view(requester, session_id):
@@ -557,7 +645,11 @@ class SearchEngine:
         if not self.store.can_view(requester, session_id):
             return ""
         s = self.store.get_session(session_id)
-        return (s.started_at or "")[:10] if s else ""
+        return self._local(s.started_at, "%Y-%m-%d") if s else ""
+
+    def _local(self, ts: str | None, fmt: str) -> str:
+        when = dates.in_zone(ts, self.tz)
+        return when.strftime(fmt) if when else ""
 
     def _tokens_of_text(self, text: str) -> set[str]:
         toks = self._text_tokens.get(text)
@@ -573,7 +665,7 @@ class SearchEngine:
             self._vectors[text] = vec
         return vec
 
-    def _session_tokens(self, requester: str, session, decision: DecisionRecord | None) -> set[str]:
+    def _session_tokens(self, requester: str, session: Session, decision: DecisionRecord | None) -> set[str]:
         """Token set of a *visible* session: event text + title + decision record text."""
         toks = self._event_tokens.get(session.id)
         if toks is None:
@@ -671,6 +763,27 @@ class SearchEngine:
             expansions.extend(raw_syn)
         total_weight = sum(g[2] for g in groups) or 1.0
 
+        def coverage(sid: str) -> float:
+            toks = tokens.get(sid, set())
+            got = 0.0
+            for stem, group, idf in groups:
+                if stem in toks:
+                    got += idf
+                elif group & toks:
+                    got += self.SYNONYM_CREDIT * idf
+            return got / total_weight
+
+        # sessions nobody summarised yet (typically still running): build the record from their events
+        built = 0
+        for sid, s in in_scope.items():
+            if sid not in decisions and coverage(sid) >= min_coverage:
+                rec = self._build_record(requester, s)
+                if rec is not None:
+                    decisions[sid] = rec
+                    built += 1
+        if info is not None:
+            info["built_records"] = built
+
         # 1+2. BM25 rankings (decisions, events grouped by session); only the order is used
         rankings: list[list[str]] = []
         cands: dict[str, _Candidate] = {}
@@ -726,14 +839,7 @@ class SearchEngine:
 
         out = []
         for c in cands.values():
-            toks = tokens.get(c.session_id, set())
-            got = 0.0
-            for stem, group, idf in groups:
-                if stem in toks:
-                    got += idf
-                elif group & toks:
-                    got += self.SYNONYM_CREDIT * idf
-            c.coverage = got / total_weight
+            c.coverage = coverage(c.session_id)
             if c.coverage < min_coverage:
                 if info is not None:
                     info["dropped_by_coverage"] += 1
@@ -780,13 +886,18 @@ class SearchEngine:
     @_traced("search.developer_activity", _activity_summary)
     def developer_activity(self, requester: str, developer: str, project: str | None = None,
                            since: datetime | str | None = None, until: datetime | str | None = None,
-                           event_types: Iterable[str] | None = None, limit: int = 50) -> list[Event]:
+                           event_types: Iterable[str] | None = None, limit: int = 50,
+                           latest: bool = False) -> list[Event]:
+        """Oldest first. With `latest`, `limit` keeps the newest events instead of the oldest.
+
+        since/until without an offset are in the team's time zone; a date alone as `until` includes that day."""
+        since, until = dates.bound(since, self.tz), dates.bound(until, self.tz, until=True)
         dev = self._resolve(developer)
         if dev is None:
             return []
         return self.store.query_events(
             requester, developer_id=dev.id, project=project, types=list(event_types) if event_types else None,
-            since=_iso(since), until=_iso(until), limit=limit,
+            since=_iso(since), until=_iso(until), limit=limit, latest=latest,
         )
 
     def _history_item(self, requester: str, rec: DecisionRecord, score: float | None = None,
@@ -811,6 +922,8 @@ class SearchEngine:
             "verification": rec.verification,
             "verification_text": self._verif_text(requester, rec),
             "evidence": {k: list(v) for k, v in rec.evidence.items()},
+            "in_progress": rec.live,
+            "last_update": self.last_update(requester, rec),
         }
 
     def _problem_history(self, requester: str, problem: str, developer: str | None = None, limit: int = 3,
@@ -911,6 +1024,8 @@ class SearchEngine:
                     DecisionRecord(session_id=sid, developer_id=evs[0].developer_id, project=evs[0].project,
                                    problem=""), self._events_for(requester, sid)),
                 "evidence": {k: list(v) for k, v in rec.evidence.items()} if rec else {},
+                "in_progress": bool(rec and rec.live),
+                "last_update": self.last_update(requester, rec) if rec else max(e.ts for e in evs),
             })
         out.sort(key=lambda d: d["last_ts"], reverse=True)
         return out
@@ -935,8 +1050,17 @@ class SearchEngine:
                     found = [me] + found
         return found
 
+    def _exact_window(self, question: str) -> tuple[tuple[datetime | None, datetime | None, str], str] | None:
+        """(window, question without the date words) if the question names a calendar date."""
+        found = dates.find_dates(question, self.now.astimezone(self.tz).date())
+        if found is None:
+            return None
+        since = dates.day_start(found.first, self.tz) if found.first else None
+        until = dates.day_start(found.last + timedelta(days=1), self.tz) if found.last else None
+        return (since, until, found.label), found.rest
+
     def _time_window(self, low: str) -> tuple[datetime, datetime, str] | None:
-        now = self.now.astimezone(timezone.utc)
+        now = self.now.astimezone(self.tz)
         today = now.replace(hour=0, minute=0, second=0, microsecond=0)
         if re.search(r"\byesterday\b", low):
             start = today - timedelta(days=1)
@@ -982,7 +1106,7 @@ class SearchEngine:
         return None
 
     @staticmethod
-    def _route(low: str, devs: list[Developer], window, path: str | None) -> str:
+    def _route(low: str, devs: list[Developer], window, path: str | None, exact: bool = False) -> str:
         if len(devs) >= 2 and _COMPARE_RE.search(low):
             return "compare"
         if path:
@@ -1000,7 +1124,8 @@ class SearchEngine:
             return "decision_history"
         if devs and _HOW_RE.search(low):
             return "problem_history"
-        return "search"
+        # "show me Rohit's session on 13 December": a person and a day are enough
+        return "activity" if devs and exact else "search"
 
     def ask(self, requester: str, question: str) -> Answer:
         tracer = observability.get_tracer()
@@ -1016,15 +1141,25 @@ class SearchEngine:
             return answer
 
     def _ask(self, requester: str, question: str) -> tuple[Answer, Any, str | None]:
+        exact = self._exact_window(question)
+        if exact is None:
+            return self._answer(requester, question, question, self._time_window(question.lower()), False)
+        window, rest = exact  # without the date: "may" is no name, "13/12/2026" no path, "december" no topic
+        answer, _, path = self._answer(requester, question, rest, window, True)
+        if answer.intent != "activity":
+            answer.text += (f"\n\n(Not limited to the date you named, {window[2]}. For one person's work in that "
+                            "period ask \"What did <name> do on <date>?\".)")
+        return answer, window, path
+
+    def _answer(self, requester: str, asked: str, question: str, window, exact: bool) -> tuple[Answer, Any, str | None]:
         low = question.lower()
         devs = self._developers_in(question, requester)
-        window = self._time_window(low)
         path = self._find_path(question)
-        intent = self._route(low, devs, window, path)
+        intent = self._route(low, devs, window, path, exact)
         names: set[str] = set()
         for d in devs:
             names |= {d.id, d.name.lower(), *d.name.lower().split()}
-        base = {"intent": intent, "requester": requester, "question": question,
+        base = {"intent": intent, "requester": requester, "question": asked,
                 "developers": [d.id for d in devs]}
         if intent == "compare":
             return self._ask_compare(requester, question, devs, names, base), window, path
@@ -1045,6 +1180,8 @@ class SearchEngine:
         date = self._session_date(requester, sid)
         lines = [f"**{_clip(rec.problem, 240) or sid}**",
                  f"- Who: {self._dev_name(rec.developer_id)} ({rec.project}, {date}) {cite(sid, ev.get('problem'))}"]
+        if rec.live:
+            lines.append(self._status_line(requester, rec))
         if rec.decision:
             lines.append(f"- Decision: {rec.decision} {cite(sid, ev.get('decision'))}")
         if rec.alternatives:
@@ -1064,9 +1201,16 @@ class SearchEngine:
                 lines.append(f"- Rationale: {_clip(s, 240)} {cite(sid, [seq])}")
         if rec.attempts:
             lines.append("- Attempts:")
-            for i, a in enumerate(rec.attempts, start=1):
-                files = f" (files: {', '.join(a.files)})" if a.files else ""
-                lines.append(f"  {i}. [{a.outcome}] {_clip(a.description, 260)}{files} {cite(sid, a.evidence)}")
+            shown = pick_attempts([a.outcome for a in rec.attempts])
+            for i in shown:
+                a = rec.attempts[i]
+                files = (f" (files: {', '.join(a.files[:MAX_ATTEMPT_FILES])}{_more(len(a.files), MAX_ATTEMPT_FILES)})"
+                         if a.files else "")
+                lines.append(f"  {i + 1}. [{a.outcome}] {_clip(a.description, 260)}{files} {cite(sid, a.evidence)}")
+            hidden = [a for i, a in enumerate(rec.attempts) if i not in shown]
+            if hidden:
+                failed = sum(1 for a in hidden if a.outcome == Outcome.FAILED)
+                lines.append(f"  ... {len(hidden)} more attempts not shown ({failed} failed)")
         else:
             events = events if events is not None else self._events_for(requester, sid)
             first = next((e for e in events if e.type == EventType.ASSISTANT and (e.content or "").strip()), None)
@@ -1077,8 +1221,9 @@ class SearchEngine:
                          f"{cite(sid, ev.get('errors'))}")
         if rec.solution:
             lines.append(f"- What worked: {_clip(rec.solution, 300)} {cite(sid, ev.get('solution'))}")
-        lines.append("- Files: " + (", ".join(f"`{f}`" for f in rec.files) if rec.files else "none recorded"))
-        lines.append("- Commits: " + (", ".join(rec.commits) if rec.commits else "none"))
+        lines.append("- Files: " + (", ".join(f"`{f}`" for f in rec.files[:MAX_FILES]) + _more(len(rec.files), MAX_FILES)
+                                    if rec.files else "none recorded"))
+        lines.append("- Commits: " + (_commit_list(rec.commits) or "none"))
         if full_verification:
             seqs = ev.get("verification")
             if rec.verification == Verification.NONE and not seqs:
@@ -1099,7 +1244,7 @@ class SearchEngine:
             problem = _clip(rec.problem, 140) if rec else ""
             level = rec.verification if rec else Verification.NONE
             lines.append(f"- {cite(c.session_id, (rec.evidence.get('problem') if rec else None))} "
-                         f"{self._dev_name(c.developer_id)} ({c.project}): {problem} (verification level: {level})")
+                         f"{self._dev_name(c.developer_id)} ({c.project}): {problem} (verification level: {level}){_in_progress(rec)}")
         return lines
 
     @staticmethod
@@ -1118,9 +1263,11 @@ class SearchEngine:
         assert rec is not None
         name = self._dev_name(rec.developer_id)
         if intent == "cross_developer":
-            head = f"Yes: {name} worked on this in {cite(rec.session_id)}."
+            head = (f"{name} is working on this now in {cite(rec.session_id)}." if self._working_now(requester, rec)
+                    else f"Yes: {name} worked on this in {cite(rec.session_id)}.")
         elif intent == "problem_history":
-            head = f"Here is how {name} handled it {cite(rec.session_id)}:"
+            head = (f"Here is what {name} has done so far {cite(rec.session_id)}:" if rec.live
+                    else f"Here is how {name} handled it {cite(rec.session_id)}:")
         else:
             head = f"Best match {cite(rec.session_id)}:"
         lines = [head, ""] + self._record_block(requester, rec) + self._related_lines(cands[1:])
@@ -1149,7 +1296,8 @@ class SearchEngine:
         sessions: list[str] = []
         records: list[DecisionRecord] = []
         for side in (result["developer1"], result["developer2"]):
-            lines += ["", f"### {side['name']}"]
+            live = bool(side["items"]) and side["items"][0]["in_progress"]
+            lines += ["", f"### {side['name']}{' (in progress)' if live else ''}"]
             if not side["items"]:
                 lines.append(f"No session from {side['name']} on this topic is visible to you.")
                 continue
@@ -1163,12 +1311,14 @@ class SearchEngine:
         if len(records) == 2:
             a, b = records
             lines += ["", "### Differences"]
-            lines.append(f"- {self._dev_name(a.developer_id)}: {_clip(a.decision or a.solution or a.problem, 200)}")
-            lines.append(f"- {self._dev_name(b.developer_id)}: {_clip(b.decision or b.solution or b.problem, 200)}")
+            for rec in (a, b):
+                lines.append(f"- {self._dev_name(rec.developer_id)}{_in_progress(rec)}: "
+                             f"{_clip(rec.decision or rec.solution or rec.problem, 200)}")
             shared = sorted(set(a.files) & set(b.files))
-            lines.append("- Shared files: " + (", ".join(f"`{f}`" for f in shared) if shared else "none"))
-            lines.append(f"- Verification levels: {self._dev_name(a.developer_id)} = {a.verification}, "
-                         f"{self._dev_name(b.developer_id)} = {b.verification}")
+            lines.append("- Shared files: " + (", ".join(f"`{f}`" for f in shared[:MAX_FILES])
+                                               + _more(len(shared), MAX_FILES) if shared else "none"))
+            lines.append(f"- Verification levels: {self._dev_name(a.developer_id)} = {a.verification}{_in_progress(a)}, "
+                         f"{self._dev_name(b.developer_id)} = {b.verification}{_in_progress(b)}")
         if not sessions:
             lines = [self._nothing("this comparison")]
         return Answer("compare", "\n".join(lines), sessions, {**base, "compare": result})
@@ -1181,7 +1331,10 @@ class SearchEngine:
                 types.append(EventType.FILE_EDIT)
         else:
             types = [EventType.COMMAND, EventType.TEST_RUN, EventType.COMMIT, EventType.FILE_EDIT]
-        events = self.developer_activity(requester, dev.id, since=since, until=until, event_types=types, limit=500)
+        events = self.developer_activity(requester, dev.id, since=since, until=until, event_types=types,
+                                         limit=ACTIVITY_FETCHED + 1, latest=True)
+        at_least = "at least " if len(events) > ACTIVITY_FETCHED else ""
+        events = events[-ACTIVITY_FETCHED:]
         data = {**base, "developer": dev.id, "since": _iso(since), "until": _iso(until), "window": label,
                 "events": [e.to_dict() for e in events]}
         if not events:
@@ -1192,13 +1345,20 @@ class SearchEngine:
         for e in events:
             by_session.setdefault(e.session_id, []).append(e)
         n_cmd = sum(1 for e in events if e.type != EventType.FILE_EDIT)
-        lines = [f"{dev.name}'s activity {label}: {n_cmd} command(s) in {len(by_session)} session(s)."]
-        for sid, evs in by_session.items():
+        lines = [f"{dev.name}'s activity {label}: {at_least}{n_cmd} command(s) in {len(by_session)} session(s). "
+                 f"Times are {self.tz}."]
+        shown: dict[str, list[Event]] = {}
+        for e in events[-ACTIVITY_LISTED:]:
+            shown.setdefault(e.session_id, []).append(e)
+        if len(events) > ACTIVITY_LISTED:
+            lines.append(f"Only the newest {ACTIVITY_LISTED} are listed; {at_least}{len(events) - ACTIVITY_LISTED} "
+                         "earlier ones are not shown (ask about a shorter period to see them).")
+        for sid, evs in shown.items():
             rec = self._decision_for(requester, sid)
-            topic = _clip(rec.problem, 160) if rec else ""
+            topic = _clip(rec.problem, 160) + _in_progress(rec) if rec else ""
             lines += ["", f"**{cite(sid)}** ({evs[0].project}) {topic}"]
             for e in evs:
-                hhmm = (e.ts or "")[11:16]
+                hhmm = self._local(e.ts, "%H:%M")
                 if e.type == EventType.FILE_EDIT:
                     lines.append(f"- {hhmm} edited `{e.file_path}` {cite(sid, [e.seq])}")
                     continue
@@ -1223,12 +1383,13 @@ class SearchEngine:
         lines = [f"Sessions that touched `{path}` (most recent first):"]
         for i, it in enumerate(items):
             sid = it["session_id"]
-            lines += ["", f"**{it['developer']}** ({it['project']}, {it['last_ts'][:10]}): "
-                          f"{_clip(it['problem'], 200)} {cite(sid, it['edit_seqs'] or it['event_seqs'])}"]
+            lines += ["", f"**{it['developer']}** ({it['project']}, {self._local(it['last_ts'], '%Y-%m-%d')}): "
+                          f"{_clip(it['problem'], 200)} {cite(sid, it['edit_seqs'] or it['event_seqs'])}"
+                          f"{' (in progress)' if it['in_progress'] else ''}"]
             lines.append(f"- File: `{it['file_path']}`")
             if it["solution"]:
                 lines.append(f"- What worked: {_clip(it['solution'], 240)} {cite(sid, it['evidence'].get('solution'))}")
-            lines.append("- Commits: " + (", ".join(it["commits"]) if it["commits"] else "none"))
+            lines.append("- Commits: " + (_commit_list(it["commits"]) or "none"))
             if i == 0:
                 lines.append(f"- Verification: {it['verification_text']} {cite(sid, it['evidence'].get('verification'))}")
             else:

@@ -11,6 +11,8 @@ Rules:
 * Commands are classified: test runs and git commits become their own event types, and
   pass/fail status is read from the output, so the extractor can tell what was *verified*
   apart from what Claude merely *suggested*.
+* The session's summary is refreshed after every reply (Stop) and at SessionEnd, so teammates can ask about
+  work that is still going on. A summary failure never affects the recorded events or the exit code.
 """
 
 from __future__ import annotations
@@ -366,6 +368,18 @@ def _failure_span(tracer: Any, payload: Any, metadata: dict[str, Any]) -> None:
         span.update(metadata=metadata, level="ERROR")
 
 
+def _refresh_summary(store: StoreAPI, payload: dict[str, Any]) -> None:
+    """After Stop / SessionEnd. Runs once the events are stored; any failure is only logged."""
+    hook = payload.get("hook_event_name")
+    if hook not in ("Stop", "SessionEnd") or not payload.get("session_id"):
+        return
+    try:
+        from .extractor import refresh_summary
+        refresh_summary(store, payload["session_id"], ended=hook == "SessionEnd")
+    except Exception as exc:  # noqa: BLE001
+        print(f"team-memory summary error: {exc}", file=sys.stderr)
+
+
 def main() -> int:
     """Hook entry point. Never fails the developer's session; never calls os._exit (see entry())."""
     tracer = observability.get_tracer("short")  # stdlib LightTracer: no SDK import in the hook
@@ -383,12 +397,7 @@ def main() -> int:
             raise
         try:
             handle_hook(store, payload)
-            if payload.get("hook_event_name") == "SessionEnd":
-                try:
-                    from .extractor import extract_session
-                    extract_session(store, payload["session_id"])
-                except ImportError:
-                    pass
+            _refresh_summary(store, payload)
         finally:
             store.close()
     except Exception as exc:  # noqa: BLE001 - hooks must never break Claude Code
