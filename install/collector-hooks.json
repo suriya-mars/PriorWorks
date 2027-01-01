@@ -1,5 +1,6 @@
 {
   "_comment": "Merge into each developer's ~/.claude/settings.json (or a project's .claude/settings.local.json). Hooks run async so they never slow Claude Code down. Set TEAM_MEMORY_SHARE=team only for projects whose sessions you want to share with your project team.",
+  "_comment_llm": "Optional: set TEAM_MEMORY_LLM_API_KEY (your team's own Anthropic key) in each developer's private environment to let Claude write the final summary at SessionEnd; its timeout must stay at 60 s. Without it summaries are rule-based and free. Never put the key in a file that is committed. TEAM_MEMORY_LLM_MODEL and TEAM_MEMORY_LLM_MONTHLY_BUDGET_USD are optional too.",
   "env": {
     "TEAM_MEMORY_DB": "\\\\fileserver\\team-memory\\team_memory.db",
     "TEAM_MEMORY_DEVELOPER": "your-name",

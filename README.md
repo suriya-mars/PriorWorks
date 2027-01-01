@@ -21,7 +21,7 @@ Each developer's Claude Code activity is captured by hooks: prompts, commands, f
 Claude Code (each developer)
   └─ hooks (async) ─► collector.py ─► redact.py ─► store.py (SQLite + FTS5, WAL)
                                                      │  events, sessions, decisions, audit_log
-                       extractor.py  ◄───────────────┤  (on SessionEnd: heuristic DDR, optional LLM DDR)
+                       extractor.py  ◄───────────────┤  (after every reply: rule-based DDR; at the end: optional Claude DDR)
                        search.py     ◄───────────────┘  (BM25 + hashed vectors, RRF, intent routing,
                                                          relevance cut-off, visibility-filtered)
 Claude Code (any developer) ─► MCP server (mcp_server.py, stdio) ─► search.py
@@ -30,6 +30,7 @@ Claude Code (any developer) ─► MCP server (mcp_server.py, stdio) ─► sear
 | Module | Role |
 |---|---|
 | `config.py` | Team cap, env-based identity (`TEAM_MEMORY_DEVELOPER`, `TEAM_MEMORY_PROJECT`, `TEAM_MEMORY_SHARE`, `TEAM_MEMORY_DB`) |
+| `dates.py` | Reads "13th December", ranges and time zones in questions and tool arguments |
 | `models.py` | Event types, verification levels, `DecisionRecord` |
 | `redact.py` | Secret and PII redaction |
 | `store.py` | Schema, visibility SQL, cap enforcement, FTS, audit |
@@ -80,6 +81,35 @@ Point the MCP server at it by using the same URL as `TEAM_MEMORY_DB` in `claude 
 ### Capture real activity
 
 Merge `install/collector-hooks.json` into each developer's `~/.claude/settings.json`, and set `TEAM_MEMORY_DEVELOPER` and `TEAM_MEMORY_DB`. Hooks run `async`, so they never slow Claude Code down. Leave `TEAM_MEMORY_SHARE=private` unless you want a project's sessions shared with its team. Use `team-memory share` or the `share_session` tool to share individual sessions.
+
+### Summaries while a session is running
+
+After every reply the session's summary is refreshed by fixed rules, which is free and local. Teammates can therefore ask about a shared session that is still going on; such answers are marked "in progress". Private sessions stay private.
+
+### Better summaries with Claude (optional, your own API key)
+
+Without a key, all summaries are rule-based and nothing is sent anywhere. To let Claude Haiku write the final summary when a session ends, install the `llm` extra (`pip install -e ".[llm]"`) and set, in each developer's private environment:
+
+| Variable | Meaning |
+|---|---|
+| `TEAM_MEMORY_LLM_API_KEY` | Your team's own Anthropic key. `ANTHROPIC_API_KEY` is never used for this. Never commit it. |
+| `TEAM_MEMORY_LLM_MODEL` | Default `claude-haiku-5-5` |
+| `TEAM_MEMORY_LLM_MONTHLY_BUDGET_USD` | Limit per month for the whole team, default 5. When it is used up, summaries go back to rules. |
+
+- With a key set, the redacted transcript of **every** finished session, private ones included, is sent once to the Anthropic API.
+- At Haiku 5.5 prices ($0.10 / $0.50 per million input / output tokens) a very long session costs about 1.5 cents, a normal one much less. Text with unusually many tokens (some non-English scripts) can pass Haiku's long-prompt price step and cost up to about 10 cents.
+- The verification level, files, commits and errors always come from recorded events, never from Claude's text.
+- `team-memory llm-status` shows the model, the spend and the budget. `team-memory extract --llm` summarizes older sessions.
+
+### Asking about dates
+
+"What did Rohit do on 13th December?" works, as do `2026-12-13`, `13/12/2026` (day first), "from 10 to 13 December", "since 13 December", "yesterday" and "last 3 days". Without a year, the most recent such day is meant. The answer always states the day it used. Weekday names ("on Monday") and whole months ("in December") are not understood yet. Dates limit questions about one person's activity; other answers say when a date was not applied.
+
+Set `TEAM_MEMORY_TIMEZONE` (for example `Asia/Kolkata`) to the same value for the whole team, in the MCP server's environment. It decides when a day starts and which times answers show. The default is UTC.
+
+### Long sessions and token use
+
+Every tool result is limited to 24,000 characters (about 6,000 tokens). Questions are answered from the summary, not the whole transcript. `get_session_timeline` returns one page at a time, and Claude is told to jump straight to a cited event and to stop once it has the answer. After 5 pages of one session the result carries a reminder. There is no hard limit on the number of calls.
 
 ### Observability (optional, admin-only)
 
@@ -149,7 +179,7 @@ Every pull request and every push to `main` runs [`ci.yml`](.github/workflows/ci
 
 ## Results
 
-Full gate (`module_gate.py run --all`), 2026-12-22, against a live PostgreSQL 17.12 + pgvector 1.0.0 container: **393 unit tests pass; every eval passes across all 11 modules.**
+Full gate (`module_gate.py run --all`), 2026-12-31, against a live PostgreSQL 17.12 + pgvector 1.0.0 container: **625 unit tests pass; every eval passes across all 12 modules.** The timing figures in the table are from 2026-12-22.
 
 | Eval | Key metrics |
 |---|---|
@@ -159,7 +189,7 @@ Full gate (`module_gate.py run --all`), 2026-12-22, against a live PostgreSQL 17
 | extractor | problem 1.0, failed attempts 1.0, verification 1.0 with **0 overclaims**, solution 0.923 (1 miss, see below) |
 | search (tuned set, 29 q) | recall@3 1.0, MRR 1.0, intent 1.0, facts 1.0, 0 leaks, honesty 1.0, p95 3.2 ms |
 | search (held-out, 24 q) | recall@3 **0.85 → 1.0**, MRR 0.825 → 0.975, facts 0.81 → 0.95; abstention and near-miss rejection 1.0 both times |
-| mcp_server | all 7 workflow questions from the product brief pass; structured tools 1.0; 0 privacy/secret leaks; 0 tool errors |
+| mcp_server | all 7 workflow questions from the product brief pass; structured tools 1.0; 0 privacy/secret leaks; 0 tool errors; largest result 23,799 characters on 300-round sessions; running sessions answered 1.0 with 0 leaks; exact dates 1.0 in two time zones |
 | store_pg (Postgres + pgvector) | visible sessions identical to dummy-data ground truth for all 20 devs (620 checks); 0 privacy leaks; search on PG matches SQLite (recall@3 1.0, answer agreement 1.0); team cap and event seq hold under concurrent threads and processes; vector search 0 leaks over 6,620 queries with 300 private decoys; search p95 2.8 ms at 3k events; ask p95 33 ms; ~860 inserts/s through Docker |
 | observability (fake Langfuse, no network beyond loopback) | span coverage 1.0 for every hook, extraction, golden question and all 11 MCP tools; 2,045 trace-field checks 1.0; 0 canary leaks in recorded spans and in exported SDK calls / OTLP bodies (10 secret formats × 9 span slots); tool outputs identical under 6 backend-failure modes; collector tracing adds p95 0.2 ms in-process and ~9 ms median per hook process (p95 of 30 process pairs 30-48 ms, mostly Windows process-start jitter; budget 50); a hung Langfuse adds 251 ms (bounded by the 250 ms flush timeout), a refused port 21 ms; MCP added p95 1.7 ms with the real SDK against a hung server; purge recall 1.0 on 1,200 traces with 0 young traces deleted across 9 failure scenarios |
 
@@ -178,5 +208,5 @@ How to read these numbers:
   - If Postgres is down, the collector hook drops that event rather than block Claude Code. A local retry spool is a possible follow-up.
 - **Embeddings are hashed bag-of-words vectors**, not a trained model. Paraphrases with no shared words rely on a small hand-written synonym table. The held-out results above show where that breaks.
 - **Evaluated on synthetic data only** (by design, per the project rules). Real sessions are messier: long transcripts, partial tool output, multiple problems per session.
-- **The LLM extractor path** (`team-memory extract --llm`, Claude Opus 5.5 with structured output) is implemented but was not run against the live API here. The heuristic extractor produces every record measured above.
-- Activity text is truncated when stored. All timestamps are UTC. Identity comes from an environment variable, not authentication. Anyone with write access to the DB file can bypass the visibility rules, so protect the file.
+- **Claude summaries have not been run against the live API yet.** They are tested with fake clients only, so try them on a few sessions before relying on them. The rule-based extractor produces every record measured above.
+- Activity text is truncated when stored. Timestamps are stored in UTC. Identity comes from an environment variable, not authentication. Anyone with write access to the DB file can bypass the visibility rules, so protect the file.

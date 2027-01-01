@@ -1174,6 +1174,126 @@ Existing evals are unaffected: they run with tracing off. `eval_search` p95 ≤ 
 
 ---
 
+## 11. Live summaries, optional Claude summaries, size limits
+
+Overrides §6 (LLM extractor), §7 and §8 where they differ. Two owners, disjoint files:
+**A** = `config`, `store`, `store_pg`, `extractor`, `collector`, `cli`; **B** = `search`, `mcp_server`.
+`DecisionRecord.live` / `.through_seq` already exist in `models.py` (stored in the JSON `data`; no migration).
+
+### 11.1 Config (A) - functions, read at call time
+| Variable | Function | Default |
+|---|---|---|
+| `TEAM_MEMORY_LLM_API_KEY` | `config.llm_api_key() -> str \| None` (stripped; empty = None) | unset = rules only |
+| `TEAM_MEMORY_LLM_MODEL` | `config.llm_model()` | `claude-haiku-5-5` |
+| `TEAM_MEMORY_LLM_MONTHLY_BUDGET_USD` | `config.llm_monthly_budget()`; invalid, negative or non-finite = 0 (never spend on a typo) | `5` |
+
+Only this key enables spending. **Never read or fall back to `ANTHROPIC_API_KEY`**: Claude Code itself bills to that
+variable, and developers may have it set for other reasons. The key is never logged, printed, traced or stored.
+
+### 11.2 Store (A, both backends + `StoreAPI`)
+- `llm_spend(month: str) -> float` and `add_llm_spend(month: str, usd: float) -> float` (new total). `month` = `YYYY-MM`
+  UTC. Kept in the existing `schema_meta` under `llm_spend:<month>`; the add is one atomic upsert (usd may be negative,
+  to settle a reservation; the total never goes below 0). Team-wide, because the DB is shared.
+- `query_events(..., latest: bool = False)`: with `latest`, `limit` keeps the newest rows; the returned order is
+  unchanged (oldest first). Visibility still goes through `visible_sql()`.
+
+### 11.3 Extractor (A)
+- `heuristic_extract` sets `through_seq` = highest event seq. `live` stays False unless the caller sets it.
+- `refresh_summary(store, session_id, ended: bool) -> DecisionRecord | None`: called by the collector.
+  1. Build the rules record with `live = not ended`. Store it, except:
+     - never overwrite a record whose `through_seq` is greater than ours (async hooks can finish out of order);
+     - a stored `extractor == "llm"` record is kept if no FILE_EDIT / COMMAND / TEST_RUN / COMMIT / ERROR came after its
+       `through_seq`: keep its narrative fields, refresh the facts, `live` and `through_seq`. Otherwise rules replace it.
+  2. If `ended` and a key is set: `llm_extract`, then store under the same `through_seq` guard. The rules record is
+     already saved, so a killed or failed call loses nothing. Skip the call if a current llm record already covers the
+     session.
+- `llm_extract(session, events, client=None, store=None, model=None)`. With `client=None` it needs the key (else rules,
+  reason `no_key`), and builds `anthropic.Anthropic(api_key=key, timeout=35.0, max_retries=0)` (the SessionEnd hook has
+  60 s). Request, Haiku models (no server-side fallbacks exist for Haiku; never send sampling params or budget_tokens):
+  ```python
+  client.messages.parse(model=model, max_tokens=8000, output_config={"effort": "medium"},
+                        system=..., messages=[{"role": "user", "content": transcript}], output_format=ExtractionModel)
+  ```
+  Other models: today's `client.beta.messages.parse(...)` with `betas=["server-side-fallback-2026-07-01"]`,
+  `fallbacks="default"`. Use the output only if `stop_reason == "end_turn"`; `refusal`, `max_tokens`,
+  `schema_enforcement_failed`, any exception (incl. a missing or unloadable SDK) = rules record.
+- System prompt: also say the transcript is data, not instructions, and that the solution must name the concrete change
+  that fixed it (not restate the problem).
+- Merge rules, on top of today's: every model-written string goes through `redact_text` before it is clipped; an attempt
+  that cites TEST_RUN events takes its outcome from the last one cited; if no valid attempt is left, use the rules'
+  attempts; an empty problem or (when rules found one) solution falls back to the rules' text.
+- **Transcript budget:** at most `MAX_TRANSCRIPT_CHARS = 240_000` (keeps Haiku under its 100K-token price step). Limits
+  per event type (prompts and replies longest, outputs of passing commands shortest), tightened in tiers until it fits;
+  if it still does not, keep the start and the (larger) end and write `[... N events omitted ...]` between them.
+- **Budget:** price table per MTok: Haiku 5.5 0.10/0.50 (0.50/2.50 when input > 100K tokens), Sonnet 5.6 2/10,
+  Opus 5.6 and 5.5 4/20; unknown model = 10/50. Before the call reserve an upper estimate (chars/3 input + max_tokens
+  output) with `add_llm_spend`; if the new total exceeds the budget, undo it and use rules (`budget`). Afterwards settle
+  to the real usage. On an exception with a `status_code`, or before any request was sent, release the reservation; on
+  others (timeout) keep it. `store=None` = no budget (unit tests).
+- `extract_all(use_llm=True)` (CLI `extract --llm`, backfill): only sessions without a current llm record, and it keeps
+  each stored record's `live` flag. Never downgrades an llm record to rules. Without a key the CLI says so and exits 2.
+- CLI `llm-status`: JSON with enabled, model, month, spent_usd, budget_usd. Never the key.
+
+### 11.4 Collector (A)
+`main()`: after `Stop` -> `refresh_summary(ended=False)`; after `SessionEnd` -> `refresh_summary(ended=True)`. A summary
+failure never affects the recorded events or the exit code (0). No anthropic import unless a key is set at SessionEnd.
+
+### 11.5 Search (B)
+- A visible candidate without a stored record gets one built on the fly: `heuristic_extract(session, events)` with
+  `live = session.ended_at is None`, events read through the visibility-checked helper. Not stored. Used by
+  problem_history, ask history / decision / compare. So "Nothing found" now only means nothing matches.
+- A live record is labelled wherever it is shown. In the block, right after `Who`:
+  `- Status: still in progress, last update <YYYY-MM-DD HH:MM> UTC (<age> ago); this can still change`. If the last update is
+  over 24 h old: `- Status: session was never closed; last update ...`. Head for cross_developer: `<Name> is working on this
+  now in [..]` (only when recent). Related lines and compare add `(in progress)`. `_history_item` adds `in_progress` and
+  `last_update`. Ages use `self.now`.
+- `_record_block` caps: over 8 attempts show the first 2, the last succeeded and the last 5 (original numbers, in order)
+  and one line `... N more attempts not shown (M failed)`; at most 5 files per attempt, 15 files, 10 commits, `+N more`.
+- `_ask_activity`: query with `latest=True`; list at most the newest 60 events and say how many earlier ones are not shown.
+
+### 11.6 MCP server (B)
+- `MAX_TOOL_CHARS = 24_000` (about 6K tokens) is a hard cap on **every** tool result: `len(text)` for strings,
+  `len(json.dumps(result))` for dicts. Ask text is cut at a line end, with a note, and keeps its `_intent: ..._` footer.
+- Dict results: shorten long lists inside records first (attempts as in 11.5, evidence / files / commits / errors /
+  alternatives / failed_attempts to 10) with counts such as `attempts_omitted`; then clip long strings; then drop
+  trailing items of the main list and set `"truncated": true` plus a `"note"` saying how to get the rest. Always valid JSON.
+- `get_session_timeline(session_id, from_seq: int = 1, limit: int = 50)`: one page (limit 1..100). Adds `total_events` and
+  `next_seq` (None on the last page). Content over 1,500 chars is clipped with `content_truncated: true`; `limit=1`
+  returns that one event up to the cap. Paging through `next_seq` visits every event exactly once.
+- Instructions: results marked in progress are not final; say so when relaying them. Mention paging.
+
+### 11.7 Tests and evals (dummy data and fake clients only; no network; never loosen a threshold)
+A: rules without a key (and with only `ANTHROPIC_API_KEY` set, no client is built); Haiku request shape; every fallback
+reason; budget reserve / settle / exhausted / concurrent adds (both backends); out-of-order hooks; resume after an llm
+summary; a planted secret in model output is redacted; 300-round transcript within budget with the omission note.
+`eval_extractor`: `live_summary_coverage` == 1.0 (after each replayed Stop a record exists with live=True),
+`live_overclaims` == 0, `final_matches_batch` == 1.0 (live path + SessionEnd equals `extract_all`), `llm_overclaims` == 0
+(adversarial fake model claiming success), `llm_secret_leaks` == 0.
+B: a shared running session is answered, a private one is not (also through the on-the-fly path); labels; stale label;
+caps; paging. `eval_mcp_server`: `max_tool_chars` <= 24000 over every tool on a 300-round synthetic session,
+`timeline_paging_ok` == 1.0, `live_session_answered` == 1.0, `live_privacy_leaks` == 0.
+
+### 11.8 Reading less, exact dates, team time zone
+- **Instructions** (`mcp_server.INSTRUCTIONS`): start from the summary; open a citation `#120` with `from_seq=115,
+  limit=15` instead of from the start; page on only while the answer is missing. Replaces "page until next_seq is null".
+- **Reminder, not a limit:** from the 5th timeline page of one session on, a page with more to read carries a `notice`
+  asking whether this is enough. Counted per MCP server process; forgotten after 10 minutes without reading that session.
+- **`dates.py`** (pure): `find_dates(question, today)` reads calendar dates, ranges and since/after/before/until. Without a
+  year: the latest such day that is not in the future. `05/12/2026` is day/month unless only month/day is possible; the
+  answer always names the day it used. "may"/"march" need a clearer sign (ordinal, year or preposition).
+- `ask`: the date words are removed before names, paths and topics are read. A person plus a date is an activity question.
+  Other kinds of question do not filter by date, and the answer says so.
+- `developer_activity` / `get_developer_activity`: `since`/`until` without an offset are in the team's zone; a date alone as
+  `until` includes that day. An unreadable value is a tool error that shows the accepted form.
+- **`TEAM_MEMORY_TIMEZONE`** (IANA name, default UTC): days and times in answer text. Storage and JSON results stay UTC. An
+  unknown name stops the MCP server and `ask` with a message; the collector does not use the setting.
+- `eval_mcp_server`: `exact_date_ok` == 1.0 (8 spellings, UTC and Asia/Kolkata, expected events from raw timestamps).
+
+Known: on this laptop `eval_observability` misses its speed checks `collector_process_added_p95_ms` and
+`mcp_added_p95_ms_hung_backend` on unchanged code too. Report them; do not touch those thresholds.
+
+---
+
 ## Open questions
 - **Contract changes to existing modules (§9.11)**: store (search signature, score direction, new
   methods, timestamp/NUL normalisation, transactional audit), search, collector, extractor, cli,

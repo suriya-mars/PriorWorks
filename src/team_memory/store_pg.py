@@ -32,8 +32,9 @@ from psycopg.rows import dict_row
 from . import config
 from .models import DecisionRecord, Developer, Event, Session, utcnow
 from .store import (
-    EmbeddingDimError, NotFound, PermissionDenied, StoreUnavailable, TeamFullError, check_ident, check_k,
-    clean_decision, clean_event, clean_session, fts_terms, resolve_in, sanitize_obj, sanitize_text,
+    EmbeddingDimError, NotFound, PermissionDenied, ResolveDecision, StoreUnavailable, TeamFullError, check_ident,
+    check_k, check_usd, clean_decision, clean_event, clean_session, fts_terms, llm_spend_key, resolve_in,
+    sanitize_obj, sanitize_text,
     team_full_message, to_utc_iso, validate_vector,
 )
 
@@ -755,7 +756,9 @@ class PgStore:
         session_id: str | None = None,
         file_path: str | None = None,
         limit: int = 100,
+        latest: bool = False,
     ) -> list[Event]:
+        """Visible events, oldest first. With `latest`, `limit` keeps the newest ones instead of the oldest."""
         q = f"SELECT {_EV_COLS} FROM events e JOIN sessions s ON s.id = e.session_id WHERE {self.visible_sql()}"
         params: dict[str, Any] = {"requester": requester, "limit": limit}
         if developer_id:
@@ -779,9 +782,11 @@ class PgStore:
         if file_path:
             q += " AND replace(e.file_path, '\\', '/') ILIKE %(fp)s"
             params["fp"] = "%" + sanitize_text(file_path).replace("\\", "/")
-        q += ' ORDER BY e.ts, e.session_id COLLATE "C", e.seq LIMIT %(limit)s'
+        d = " DESC" if latest else ""
+        q += f' ORDER BY e.ts{d}, e.session_id COLLATE "C"{d}, e.seq{d} LIMIT %(limit)s'
         self._fresh_stats()
-        return [_event(r) for r in self._all(q, params)]
+        rows = self._all(q, params)
+        return [_event(r) for r in (reversed(rows) if latest else rows)]
 
     def _fts(self, table: str, alias: str, cols: str, requester: str, terms: Sequence[str],
              developer_id: str | None, limit: int) -> list[dict]:
@@ -811,9 +816,19 @@ class PgStore:
         return [(_event(r), float(r["score"])) for r in rows]
 
     # ------------------------------------------------------------------ decisions
-    def upsert_decision(self, record: DecisionRecord) -> DecisionRecord:
-        data, search_text = clean_decision(record)
+    def upsert_decision(self, record: DecisionRecord, resolve: ResolveDecision | None = None) -> DecisionRecord:
         with self._tx() as conn:
+            if resolve is not None:
+                # the session row lock also serialises the very first insert of a decision
+                conn.execute("SELECT 1 AS ok FROM sessions WHERE id = %(sid)s FOR UPDATE", {"sid": record.session_id})
+                old = conn.execute(f"SELECT {_DEC_COLS} FROM decisions d WHERE d.session_id = %(sid)s",
+                                   {"sid": record.session_id}).fetchone()
+                stored = _decision(old) if old else None
+                chosen = resolve(stored)
+                if chosen is None:
+                    return stored if stored is not None else record
+                record = chosen
+            data, search_text = clean_decision(record)
             row = conn.execute(
                 """INSERT INTO decisions (session_id, developer_id, project, problem, verification, data,
                                           search_text, created_at)
@@ -876,6 +891,22 @@ class PgStore:
             "SELECT (SELECT count(*) FROM developers) AS developers, (SELECT count(*) FROM sessions) AS sessions, "
             "(SELECT count(*) FROM sessions WHERE share = 'team') AS shared_sessions, "
             "(SELECT count(*) FROM events) AS events, (SELECT count(*) FROM decisions) AS decisions"))
+
+    # ------------------------------------------------------------------ llm spend
+    def llm_spend(self, month: str) -> float:
+        row = self._one("SELECT value FROM schema_meta WHERE key = %(k)s", {"k": llm_spend_key(month)})
+        return float(row["value"]) if row else 0.0
+
+    def add_llm_spend(self, month: str, usd: float) -> float:
+        """Atomically add `usd` (negative to settle a reservation); returns the new total, never below 0."""
+        with self._conn() as conn:  # one statement = one transaction; ON CONFLICT locks the row
+            row = conn.execute(
+                "INSERT INTO schema_meta (key, value) "
+                "VALUES (%(k)s, round(greatest(0, %(u)s::float8::numeric), 10)::text) "
+                "ON CONFLICT (key) DO UPDATE SET value = "
+                "round(greatest(0, schema_meta.value::numeric + %(u)s::float8::numeric), 10)::text "
+                "RETURNING value", {"k": llm_spend_key(month), "u": check_usd(usd)}).fetchone()
+        return float(row["value"])
 
     # ------------------------------------------------------------------ vectors
     def set_decision_embedding(self, decision_id: int, vector: Sequence[float], model: str | None = None) -> None:

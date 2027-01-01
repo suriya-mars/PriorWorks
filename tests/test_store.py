@@ -60,6 +60,13 @@ __all__ = [
     "test_delete_cascade_removes_embedding",
     "test_concurrent_team_cap_race",
     "test_concurrent_seq_unique",
+    "test_query_events_latest",
+    "test_query_events_latest_is_visibility_filtered",
+    "test_llm_spend",
+    "test_llm_spend_rejects_bad_input",
+    "test_concurrent_llm_spend",
+    "test_upsert_decision_resolve",
+    "test_concurrent_resolve_never_loses_the_newest",
 ]
 
 SQLITE_ONLY = {"test_wal_file_store", "test_fts_query_is_safe", "test_sqlite_migrates_embedding_columns",
@@ -200,6 +207,78 @@ def test_query_events_filters(team_store):
     assert len(team_store.query_events("sunil", file_path="db.py")) == 1
     assert len(team_store.query_events("sunil", file_path="APP\\DB.PY")) == 1  # case-insensitive, \ -> /
     assert len(team_store.query_events("sunil", until="2026-12-20T10:30:00+00:00")) == 1
+
+
+def test_query_events_latest(team_store):
+    _session(team_store, "s-a", "rohit")
+    _session(team_store, "S-b", "rohit")
+    for i in range(6):  # equal timestamps in pairs: the tie order must match too
+        team_store.add_event(Event("s-a" if i % 2 else "S-b", "rohit", "PaymentAPI", EventType.COMMAND, f"c{i}",
+                                   ts=f"2026-12-20T10:0{i // 2}:00+00:00"))
+    everything = [e.id for e in team_store.query_events("rohit")]
+    assert len(everything) == 6
+    assert [e.id for e in team_store.query_events("rohit", latest=True)] == everything
+    for n in (1, 3, 5):
+        assert [e.id for e in team_store.query_events("rohit", limit=n, latest=True)] == everything[-n:]
+        assert [e.id for e in team_store.query_events("rohit", limit=n)] == everything[:n]
+
+
+def test_query_events_latest_is_visibility_filtered(team_store):
+    _session(team_store, "shared", "sunil")
+    _session(team_store, "private", "sunil", share="private")
+    for i, sid in enumerate(("shared", "private")):
+        team_store.add_event(Event(sid, "sunil", "PaymentAPI", EventType.COMMAND, sid,
+                                   ts=f"2026-12-20T1{i}:00:00+00:00"))
+    # the newest event is private: it neither shows up nor uses up the limit
+    assert [e.session_id for e in team_store.query_events("rohit", limit=1, latest=True)] == ["shared"]
+
+
+def test_llm_spend(store):
+    assert store.llm_spend("2026-12") == 0.0
+    assert store.add_llm_spend("2026-12", 0.0127) == pytest.approx(0.0127)
+    assert store.add_llm_spend("2026-12", 1e-7) == pytest.approx(0.0127001)
+    assert store.add_llm_spend("2026-12", -0.01) == pytest.approx(0.0027001)
+    assert store.llm_spend("2026-12") == pytest.approx(0.0027001)
+    assert store.llm_spend("2027-01") == 0.0
+    assert store.add_llm_spend("2026-12", -9) == 0.0
+    assert store.add_llm_spend("2027-01", -1) == 0.0
+
+
+def test_llm_spend_rejects_bad_input(store):
+    for month in ("2026-13", "2026-1", "", "embedding_dim", None):
+        with pytest.raises(ValueError):
+            store.add_llm_spend(month, 1)
+        with pytest.raises(ValueError):
+            store.llm_spend(month)
+    for usd in (float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            store.add_llm_spend("2026-12", usd)
+
+
+def _decision(seq, problem="p"):
+    return DecisionRecord("s", "rohit", "PaymentAPI", problem=problem, through_seq=seq)
+
+
+def test_upsert_decision_resolve(team_store):
+    _session(team_store, "s", "rohit")
+    seen = []
+
+    def newer_only(rec):
+        def resolve(stored):
+            seen.append(stored and stored.through_seq)
+            return None if stored and stored.through_seq > rec.through_seq else rec
+        return resolve
+
+    five, three = _decision(5, "five"), _decision(3, "three")
+    first = team_store.upsert_decision(five, resolve=newer_only(five))
+    assert first.id and first.through_seq == 5
+    kept = team_store.upsert_decision(three, resolve=newer_only(three))
+    assert (kept.id, kept.problem) == (first.id, "five") and seen == [None, 5]
+    # resolve may return another record than the one passed in, and the index follows it
+    team_store.upsert_decision(three, resolve=lambda stored: _decision(6, "sixfold"))
+    assert team_store.get_decision("s").problem == "sixfold"
+    assert [r.session_id for r, _ in team_store.search_decisions("rohit", ["sixfold"])] == ["s"]
+    assert team_store.search_decisions("rohit", ["five"]) == []
 
 
 # ------------------------------------------------------------------ backend jobs
@@ -599,6 +678,52 @@ def test_concurrent_seq_unique(store, store_factory):
         t.join(120)
     assert errors == []
     assert [e.seq for e in store.get_events("race")] == list(range(1, 201))
+
+
+def _in_parallel(n, fn):
+    errors: list = []
+    barrier = threading.Barrier(n)
+
+    def run(i):
+        barrier.wait()
+        try:
+            fn(i)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(120)
+    assert errors == []
+
+
+def test_concurrent_llm_spend(store, store_factory):
+    handles = [store_factory() for _ in range(8)]
+
+    def spend(i):
+        for _ in range(25):
+            handles[i].add_llm_spend("2026-12", 0.01)
+            handles[i].add_llm_spend("2026-12", -0.004)
+
+    _in_parallel(8, spend)
+    assert store.llm_spend("2026-12") == pytest.approx(8 * 25 * 0.006)
+
+
+def test_concurrent_resolve_never_loses_the_newest(store, store_factory):
+    store.add_developer("rohit")
+    _session(store, "s", "rohit")
+    handles = [store_factory() for _ in range(8)]
+
+    def write(i):
+        for seq in range(i + 1, 80, 8):
+            rec = _decision(seq)
+            handles[i].upsert_decision(
+                rec, resolve=lambda old, rec=rec: None if old and old.through_seq > rec.through_seq else rec)
+
+    _in_parallel(8, write)
+    assert store.get_decision("s").through_seq == 79
 
 
 # ------------------------------------------------------------------ SQLite only

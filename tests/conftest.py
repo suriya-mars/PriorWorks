@@ -16,6 +16,9 @@ def _tracing_off(monkeypatch):
     for name in list(os.environ):
         if name in _TRACING_ENV or name.startswith("LANGFUSE_"):
             monkeypatch.delenv(name, raising=False)
+        # nor spend money or depend on the developer's own time zone (§11.3, §11.8)
+        if name.startswith("TEAM_MEMORY_LLM_") or name == "TEAM_MEMORY_TIMEZONE":
+            monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("TEAM_MEMORY_TRACING", "off")
     observability.set_tracer(None)
     yield

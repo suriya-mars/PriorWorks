@@ -132,6 +132,8 @@ class DecisionRecord:
     errors: list[str] = field(default_factory=list)
     evidence: dict[str, list[int]] = field(default_factory=dict)  # field name -> event seqs
     extractor: str = "heuristic"
+    live: bool = False            # the session was still running when this was written
+    through_seq: int | None = None  # last event seq this record covers
     created_at: str = field(default_factory=utcnow)
     id: int | None = None
 

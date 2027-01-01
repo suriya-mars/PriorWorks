@@ -3,13 +3,14 @@
   "modules": {
     "config":     {"tests": ["tests/test_config.py"],     "eval": null,         "deps": []},
     "models":     {"tests": ["tests/test_models.py"],     "eval": null,         "deps": []},
+    "dates":      {"tests": ["tests/test_dates.py"],      "eval": null,         "deps": []},
     "redact":     {"tests": ["tests/test_redact.py"],     "eval": "redact",     "deps": []},
     "store":      {"tests": ["tests/test_store.py"],      "eval": "store",      "deps": ["config", "models"]},
     "dummy_data": {"tests": ["tests/test_dummy_data.py"], "eval": null,         "deps": []},
     "observability": {"tests": ["tests/test_observability.py"], "eval": "observability", "deps": ["config", "redact", "store"]},
     "collector":  {"tests": ["tests/test_collector.py"],  "eval": "collector",  "deps": ["store", "redact", "dummy_data", "observability"]},
     "extractor":  {"tests": ["tests/test_extractor.py"],  "eval": "extractor",  "deps": ["store", "collector", "observability"]},
-    "search":     {"tests": ["tests/test_search.py"],     "eval": "search",     "deps": ["store", "extractor", "observability"]},
+    "search":     {"tests": ["tests/test_search.py"],     "eval": "search",     "deps": ["store", "extractor", "observability", "dates"]},
     "mcp_server": {"tests": ["tests/test_mcp_server.py"], "eval": "mcp_server", "deps": ["search", "observability"]},
     "store_pg":   {"tests": ["tests/test_store_pg.py"],   "eval": "store_pg",   "deps": ["store", "collector", "extractor", "search", "dummy_data"]}
   }

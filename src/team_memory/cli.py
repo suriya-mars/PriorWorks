@@ -5,7 +5,8 @@
     team-memory roster | stats
     team-memory add-dev ID --name NAME [--role ROLE]           # refuses a 21st member
     team-memory remove-dev ID                                 # deletes the developer and all their data
-    team-memory extract [--llm]
+    team-memory extract [--llm]                               # --llm needs TEAM_MEMORY_LLM_API_KEY (costs money)
+    team-memory llm-status                                    # optional Claude summaries: model, spend, budget
     team-memory ask "How did Sunil implement JWT?" --as rohit
     team-memory share SESSION_ID team|private --as OWNER
     team-memory delete-session SESSION_ID --as OWNER
@@ -121,13 +122,39 @@ def cmd_remove_dev(args: argparse.Namespace) -> int:
 def cmd_extract(args: argparse.Namespace) -> int:
     from .extractor import extract_all
 
-    print(f"extracted {len(extract_all(_store(args), use_llm=args.llm))} decision records")
+    if args.llm and config.llm_api_key() is None:
+        print("team-memory extract --llm: TEAM_MEMORY_LLM_API_KEY is not set, so Claude summaries are off "
+              "(ANTHROPIC_API_KEY is never used). Run without --llm for rules only.", file=sys.stderr)
+        return 2
+    records = extract_all(_store(args), use_llm=args.llm)
+    print(f"extracted {len(records)} decision records")
+    if args.llm:
+        print(f"{sum(r.extractor == 'llm' for r in records)} of them are Claude summaries")
+    return 0
+
+
+def cmd_llm_status(args: argparse.Namespace) -> int:
+    from .extractor import llm_month
+
+    month = llm_month()
+    store = _store(args)
+    try:
+        spent = store.llm_spend(month)
+    finally:
+        store.close()
+    print(json.dumps({"enabled": config.llm_api_key() is not None, "model": config.llm_model(), "month": month,
+                      "spent_usd": round(spent, 6), "budget_usd": config.llm_monthly_budget()}, indent=2))
     return 0
 
 
 def cmd_ask(args: argparse.Namespace) -> int:
     from .search import SearchEngine
 
+    try:
+        config.team_timezone()
+    except ValueError as exc:
+        print(f"team-memory ask: {exc}", file=sys.stderr)
+        return 2
     answer = SearchEngine(_store(args)).ask(args.as_dev or config.current_developer(), args.question)
     print(answer.text)
     return 0
@@ -274,6 +301,8 @@ def _main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("extract")
     p.add_argument("--llm", action="store_true")
     p.set_defaults(func=cmd_extract)
+    sub.add_parser("llm-status", help="optional Claude summaries: model, spend and budget (JSON, never the key)"
+                   ).set_defaults(func=cmd_llm_status)
     p = sub.add_parser("ask")
     p.add_argument("question")
     p.add_argument("--as", dest="as_dev")

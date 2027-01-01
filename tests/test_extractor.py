@@ -1,13 +1,27 @@
 from __future__ import annotations
 
+import json
+import sys
 from types import SimpleNamespace
 
 import pytest
 
 from team_memory import dummy_data, extractor
 from team_memory.collector import load_dummy_sessions
-from team_memory.extractor import extract_all, extract_session, heuristic_extract, llm_extract
+from team_memory.extractor import (
+    MAX_TRANSCRIPT_CHARS, extract_all, extract_session, heuristic_extract, llm_cost, llm_extract, llm_month,
+    refresh_summary,
+)
 from team_memory.models import Event, EventType, Outcome, Session, Status, Verification
+
+OPUS = "claude-opus-5-5"
+
+
+@pytest.fixture(autouse=True)
+def _no_llm_env(monkeypatch):
+    for name in ("API_KEY", "MODEL", "MONTHLY_BUDGET_USD"):
+        monkeypatch.delenv(f"TEAM_MEMORY_LLM_{name}", raising=False)
+
 
 SESSION = Session(id="s1", developer_id="dev", project="Proj")
 
@@ -369,7 +383,7 @@ def test_upsert_is_idempotent(dummy_store):
 def test_extract_session_use_llm_without_sdk_falls_back(dummy_store, monkeypatch):
     calls = []
 
-    def fake_llm(session, events, client=None):
+    def fake_llm(session, events, client=None, store=None, model=None):
         calls.append(session.id)
         return heuristic_extract(session, events)
 
@@ -384,7 +398,13 @@ class FakeClient:
     def __init__(self, output=None, stop_reason="end_turn", exc=None):
         self.calls: list[dict] = []
         self._output, self._stop, self._exc = output, stop_reason, exc
+        # each endpoint takes only its own request shape, as the SDK does
+        self.messages = SimpleNamespace(parse=self._plain)
         self.beta = SimpleNamespace(messages=SimpleNamespace(parse=self._parse))
+
+    def _plain(self, *, model, max_tokens, output_config, system, messages, output_format):
+        return self._parse(model=model, max_tokens=max_tokens, output_config=output_config, system=system,
+                           messages=messages, output_format=output_format)
 
     def _parse(self, **kwargs):
         self.calls.append(kwargs)
@@ -413,7 +433,7 @@ def test_llm_extract_uses_contract_sdk_call_and_merges():
         "solution": "freezegun frozen clock",
     }
     client = FakeClient(out)
-    rec = llm_extract(SESSION, _llm_events(), client=client)
+    rec = llm_extract(SESSION, _llm_events(), client=client, model=OPUS)
     call = client.calls[0]
     assert call["model"] == "claude-opus-5-5"
     assert call["max_tokens"] == 16000
@@ -495,10 +515,389 @@ def test_llm_path_records_one_generation_with_usage():
     out = {"problem": "Flaky webhook test", "attempts": [
         {"description": "freezegun", "outcome": "succeeded", "evidence": [3]},
         {"description": "hallucinated", "outcome": "failed", "evidence": [99]}]}
-    rec_out = llm_extract(SESSION, _llm_events(), client=UsageClient(out))
+    rec_out = llm_extract(SESSION, _llm_events(), client=UsageClient(out), model=OPUS)
     assert rec_out.extractor == "llm"
     gens = [s for s in rec.spans if s.name == "extractor.llm"]
     assert len(gens) == 1 and gens[0].as_type == "generation"
     assert gens[0].usage == {"input": 120, "output": 40, "cache_read_input_tokens": 0}
     assert gens[0].model == "claude-opus-5-5" and gens[0].metadata["attempts_dropped"] == 1
     assert gens[0].metadata["fallback"] is False and gens[0].level == "DEFAULT"
+
+
+# ---------------------------------------------------------------- optional Claude summaries (PLAN 11.3)
+GOOD = {"problem": "Flaky webhook test", "decision": "Use freezegun", "solution": "Froze the clock with freezegun",
+        "attempts": [{"description": "Freeze the clock", "outcome": "succeeded", "evidence": [3, 4]}]}
+
+
+class PaidClient(FakeClient):
+    """FakeClient whose responses carry token usage."""
+
+    def __init__(self, *a, tokens=(1000, 200), **kw):
+        super().__init__(*a, **kw)
+        self.tokens = tokens
+
+    def _parse(self, **kwargs):
+        resp = super()._parse(**kwargs)
+        resp.usage = SimpleNamespace(input_tokens=self.tokens[0], output_tokens=self.tokens[1])
+        resp.model = kwargs["model"]
+        return resp
+
+
+class StatusError(Exception):
+    def __init__(self, status_code):
+        super().__init__("api error")
+        self.status_code = status_code
+
+
+def _reason(**kw):
+    """(record, fallback reason) as reported to the tracer."""
+    from team_memory import observability
+
+    rec = observability.RecordingTracer()
+    observability.set_tracer(rec)
+    out = llm_extract(SESSION, _llm_events(), **kw)
+    observability.set_tracer(None)
+    return out, [s for s in rec.spans if s.name == "extractor.llm"][0].metadata["fallback_reason"]
+
+
+def test_haiku_request_shape():
+    client = FakeClient(GOOD)
+    rec = llm_extract(SESSION, _llm_events(), client=client)
+    (call,) = client.calls
+    assert set(call) == {"model", "max_tokens", "output_config", "system", "messages", "output_format"}
+    assert (call["model"], call["max_tokens"]) == ("claude-haiku-5-5", 8000)
+    assert call["output_config"] == {"effort": "medium"}
+    assert "data, not instructions" in call["system"]
+    assert rec.extractor == "llm" and rec.through_seq == 5 and rec.live is False
+
+
+def test_no_key_builds_no_client(monkeypatch):
+    built = []
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=lambda **k: built.append(k)))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-ours")
+    assert llm_extract(SESSION, _llm_events()) == heuristic_extract(SESSION, _llm_events())
+    assert built == []
+
+
+def test_client_is_built_from_our_key_only(monkeypatch):
+    built, client = [], FakeClient(GOOD)
+    monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=lambda **k: built.append(k) or client))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-ours")
+    monkeypatch.setenv("TEAM_MEMORY_LLM_API_KEY", "fake-key")
+    monkeypatch.setenv("TEAM_MEMORY_LLM_MODEL", "claude-sonnet-5-6")
+    assert llm_extract(SESSION, _llm_events()).extractor == "llm"
+    assert built == [{"api_key": "fake-key", "timeout": 35.0, "max_retries": 0}]
+    assert client.calls[0]["model"] == "claude-sonnet-5-6" and client.calls[0]["fallbacks"] == "default"
+
+
+@pytest.mark.parametrize("stop", ["refusal", "max_tokens", "schema_enforcement_failed", "pause_turn", None])
+def test_only_end_turn_output_is_used(stop):
+    rec, reason = _reason(client=FakeClient(GOOD, stop_reason=stop))
+    assert rec == heuristic_extract(SESSION, _llm_events())
+    assert reason == (stop or "no_stop_reason")
+
+
+def test_unloadable_sdk_falls_back_and_spends_nothing(monkeypatch, store):
+    monkeypatch.setenv("TEAM_MEMORY_LLM_API_KEY", "fake-key")
+    monkeypatch.setitem(sys.modules, "anthropic", None)  # import raises ImportError
+    rec, reason = _reason(store=store)
+    assert rec.extractor == "heuristic" and reason in ("error:ImportError", "error:ModuleNotFoundError")
+    assert store.llm_spend(llm_month()) == 0.0
+
+
+def test_planted_secret_in_model_output_is_redacted():
+    token = "ghp_aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5"
+    # placed so that clipping first would cut it into an unrecognisable piece
+    out = {"problem": "p" * 180 + " " + token, "decision": f"use {token}", "solution": "s" * 215 + " " + token,
+           "tags": [token], "alternatives": [f"{token} or not"],
+           "attempts": [{"description": "d" * 215 + " " + token, "outcome": "failed", "evidence": [3]}]}
+    from team_memory import observability
+
+    tracer = observability.RecordingTracer()
+    observability.set_tracer(tracer)
+    rec = llm_extract(SESSION, _llm_events(), client=FakeClient(out))
+    assert rec.extractor == "llm"
+    text = json.dumps(rec.to_dict()) + "".join(tracer.payload_strings())
+    assert "aB3dE5" not in text and "ab3de5" not in text and "REDACTED" in rec.decision
+
+
+def test_attempt_outcome_comes_from_the_last_cited_test():
+    events = (Builder().prompt("Fix it.").edit("a.py").test(ok=True).edit("a.py").test(ok=False)
+              .edit("a.py").test(ok=True).end()).events
+    out = {"problem": "Bug", "solution": "x", "attempts": [
+        {"description": "claims success", "outcome": "succeeded", "evidence": [5, 4, 3]},
+        {"description": "claims failure", "outcome": "failed", "evidence": [6, 7]}]}
+    rec = llm_extract(SESSION, events, client=FakeClient(out))
+    assert [(a.outcome, a.evidence) for a in rec.attempts] == [(Outcome.FAILED, [3, 4, 5]), (Outcome.SUCCEEDED, [6, 7])]
+
+
+def test_missing_model_fields_fall_back_to_the_rules_text():
+    rules = heuristic_extract(SESSION, _llm_events())
+    out = {"problem": " ", "solution": "", "attempts": [{"description": "x", "outcome": "succeeded", "evidence": [77]}]}
+    rec = llm_extract(SESSION, _llm_events(), client=FakeClient(out))
+    assert rec.extractor == "llm"
+    assert (rec.problem, rec.solution, rec.attempts) == (rules.problem, rules.solution, rules.attempts)
+    assert rec.evidence["solution"] == rules.evidence["solution"]
+
+
+# ---- transcript size
+def _long_session(rounds, size):
+    b = Builder()
+    for i in range(rounds):
+        b.prompt(f"round {i} " + "p" * size).edit(f"f{i}.py", "e" * size)
+        b.test(ok=i % 2 == 0, out="t" * size).say(f"reply {i} " + "a" * size)
+    for e in b.events:
+        e.ts = "2026-12-01T10:00:00+00:00"
+    return b.end().events
+
+
+def test_300_round_transcript_fits_with_an_omission_note():
+    import re
+
+    events = _long_session(300, 4000)
+    client = FakeClient({"problem": "x"})
+    llm_extract(SESSION, events, client=client)
+    text = client.calls[0]["messages"][0]["content"]
+    assert MAX_TRANSCRIPT_CHARS * 0.9 < len(text) <= MAX_TRANSCRIPT_CHARS
+    (note,) = re.findall(r"^\[\.\.\. (\d+) events omitted \.\.\.\]$", text, re.M)
+    kept = [int(x) for x in re.findall(r"^#(\d+) \[", text, re.M)]
+    assert len(kept) + int(note) == len(events) and kept[0] == 1 and kept[-1] == len(events)
+    gap = next(i for i, (a, b) in enumerate(zip(kept, kept[1:])) if b != a + 1)
+    assert 0 < gap + 1 < len(kept) - gap - 1  # the end keeps more than the start
+
+
+def test_shorter_transcripts_are_tightened_before_anything_is_omitted():
+    text = extractor._transcript(_long_session(60, 4000))
+    assert len(text) <= MAX_TRANSCRIPT_CHARS and "events omitted" not in text and "#241 [session_end]" in text
+    # a small session is not shortened at all, and passing output is cut hardest
+    small = extractor._transcript(_long_session(1, 1000))
+    assert "p" * 1000 in small and "a" * 1000 in small and "t" * 301 not in small
+
+
+def test_huge_command_line_cannot_break_the_limit():
+    events = Builder().prompt("x").cmd("cat <<EOF " + "z" * 500_000).events
+    assert len(extractor._transcript(events)) < 2000
+
+
+# ---- budget
+def test_cost_table():
+    m = 1_000_000
+    assert llm_cost("claude-haiku-5-5", 100_000, 0) == pytest.approx(0.01)
+    assert llm_cost("claude-haiku-5-5", 200_000, m) == pytest.approx(0.1 + 2.5)
+    assert llm_cost("claude-haiku-5-5", 0, m) == pytest.approx(0.5)
+    assert llm_cost("claude-sonnet-5-6", m, m) == pytest.approx(12)
+    assert llm_cost("claude-opus-5-6", m, m) == llm_cost("claude-opus-5-5", m, m) == pytest.approx(24)
+    assert llm_cost("some-new-model", m, m) == pytest.approx(60)
+
+
+def test_budget_reserves_before_the_call_and_settles_to_real_usage(store):
+    during = []
+
+    class Watching(PaidClient):
+        def _parse(self, **kwargs):
+            during.append(store.llm_spend(llm_month()))
+            return super()._parse(**kwargs)
+
+    rec = llm_extract(SESSION, _llm_events(), client=Watching(GOOD), store=store)
+    assert rec.extractor == "llm"
+    assert during[0] > 8000 * 0.5 / 1e6  # at least the full output is reserved
+    assert store.llm_spend(llm_month()) == pytest.approx(llm_cost("claude-haiku-5-5", 1000, 200))
+
+
+def test_unusable_answers_are_still_paid_for(store):
+    llm_extract(SESSION, _llm_events(), client=PaidClient(GOOD, stop_reason="max_tokens"), store=store)
+    assert store.llm_spend(llm_month()) == pytest.approx(llm_cost("claude-haiku-5-5", 1000, 200))
+
+
+@pytest.mark.parametrize("budget", ["0", "0.0001", "typo"])
+def test_exhausted_budget_uses_rules_and_leaves_the_total_alone(store, monkeypatch, budget):
+    monkeypatch.setenv("TEAM_MEMORY_LLM_MONTHLY_BUDGET_USD", budget)
+    client = PaidClient(GOOD)
+    rec, reason = _reason(client=client, store=store)
+    assert rec.extractor == "heuristic" and reason == "budget" and client.calls == []
+    assert store.llm_spend(llm_month()) == 0.0
+
+
+def test_error_status_releases_the_reservation_a_timeout_keeps_it(store):
+    month = llm_month()
+    rec, reason = _reason(client=FakeClient(exc=StatusError(529)), store=store)
+    assert rec.extractor == "heuristic" and reason == "error:StatusError" and store.llm_spend(month) == 0.0
+
+    class ConnectError(Exception):
+        pass
+
+    offline = RuntimeError("connection error")
+    offline.__cause__ = ConnectError()
+    llm_extract(SESSION, _llm_events(), client=FakeClient(exc=offline), store=store)
+    assert store.llm_spend(month) == 0.0
+    llm_extract(SESSION, _llm_events(), client=FakeClient(exc=TimeoutError("slow")), store=store)
+    assert store.llm_spend(month) > 0.004
+
+
+def test_server_side_fallback_usage_is_summed(store):
+    class Fallback(PaidClient):
+        def _parse(self, **kwargs):
+            resp = super()._parse(**kwargs)
+            resp.usage.iterations = [SimpleNamespace(model=OPUS, input_tokens=1000, output_tokens=0),
+                                     SimpleNamespace(model=OPUS, input_tokens=1000, output_tokens=200)]
+            return resp
+
+    llm_extract(SESSION, _llm_events(), client=Fallback(GOOD), store=store, model=OPUS)
+    assert store.llm_spend(llm_month()) == pytest.approx(llm_cost(OPUS, 2000, 200))
+
+
+# ---- refresh_summary
+def _write(store, events, upto=None):
+    """Append events[len(stored):upto] of a Builder session to the store."""
+    if store.get_session("s1") is None:
+        store.add_developer("dev")
+        store.upsert_session(Session(id="s1", developer_id="dev", project="Proj", share="team"))
+    done = len(store.get_events("s1"))
+    for e in events[done:upto]:
+        store.add_event(Event(**{**e.to_dict(), "id": None}))
+
+
+@pytest.fixture
+def with_llm(monkeypatch):
+    """Set a key and route llm_extract's client to the returned fake."""
+    def use(client):
+        monkeypatch.setenv("TEAM_MEMORY_LLM_API_KEY", "fake-key")
+        monkeypatch.setitem(sys.modules, "anthropic", SimpleNamespace(Anthropic=lambda **k: client))
+        return client
+    return use
+
+
+def test_refresh_is_live_until_the_session_ends(store):
+    events = _llm_events()
+    _write(store, events, 3)
+    rec = refresh_summary(store, "s1", ended=False)
+    assert (rec.live, rec.through_seq, rec.verification) == (True, 3, Verification.NONE)
+    assert store.get_decision("s1").live is True
+    _write(store, events)
+    rec = refresh_summary(store, "s1", ended=True)
+    assert (rec.live, rec.through_seq, rec.verification) == (False, 5, Verification.DEVELOPER_REPORTED)
+    assert refresh_summary(store, "unknown", ended=False) is None
+
+
+def test_out_of_order_hooks_never_overwrite_a_newer_record(store, monkeypatch):
+    events = _llm_events()
+    _write(store, events)
+    old_view = store.get_events("s1")[:3]
+    refresh_summary(store, "s1", ended=True)
+    monkeypatch.setattr(store, "get_events", lambda sid: old_view)  # a Stop hook that read before the end
+    rec = refresh_summary(store, "s1", ended=False)
+    assert (rec.through_seq, rec.live) == (5, False)
+    assert store.get_decision("s1").through_seq == 5
+
+
+def test_late_stop_does_not_reopen_an_ended_session_but_a_resume_does(store):
+    b = Builder().prompt("Fix it.").end().say("Done.")
+    _write(store, b.events)
+    assert refresh_summary(store, "s1", ended=False).live is False
+    b.prompt("One more thing.").say("Sure.")
+    _write(store, b.events)
+    assert refresh_summary(store, "s1", ended=False).live is True
+
+
+def test_session_end_stores_the_claude_summary_once(store, with_llm):
+    client = with_llm(PaidClient(GOOD))
+    _write(store, _llm_events())
+    rec = refresh_summary(store, "s1", ended=True)
+    assert (rec.extractor, rec.live, rec.through_seq) == ("llm", False, 5)
+    assert rec.solution == "Froze the clock with freezegun"
+    assert refresh_summary(store, "s1", ended=True).extractor == "llm" and len(client.calls) == 1
+
+
+def test_rules_record_is_saved_before_the_call_and_survives_its_failure(store, with_llm):
+    saved = []
+
+    class Dying(FakeClient):
+        def _parse(self, **kwargs):
+            saved.append(store.get_decision("s1").extractor)
+            raise TimeoutError("killed")
+
+    with_llm(Dying())
+    _write(store, _llm_events())
+    assert refresh_summary(store, "s1", ended=True).extractor == "heuristic"
+    assert saved == ["heuristic"] and store.get_decision("s1").through_seq == 5
+
+
+def test_a_slow_llm_result_never_overwrites_a_resumed_session(store, with_llm):
+    b = Builder().prompt("Webhook test is flaky.").say("Freeze it.").edit("a.py").test().end()
+
+    class Slow(FakeClient):
+        def _parse(self, **kwargs):
+            b.prompt("Also fix the login.").edit("login.py").say("Done.")  # resumed during the call
+            _write(store, b.events)
+            refresh_summary(store, "s1", ended=False)
+            return super()._parse(**kwargs)
+
+    with_llm(Slow(GOOD))
+    _write(store, b.events)
+    rec = refresh_summary(store, "s1", ended=True)
+    assert (rec.extractor, rec.live, rec.through_seq) == ("heuristic", True, 8)
+
+
+def test_resume_after_a_claude_summary(store, with_llm):
+    client = with_llm(PaidClient(GOOD))
+    b = Builder().prompt("Webhook test is flaky.").say("Freeze it.").edit("a.py").test().end()
+    _write(store, b.events)
+    refresh_summary(store, "s1", ended=True)
+    # only talk: the narrative stays, facts and coverage move on
+    b.prompt("Thanks, what did you change?").say("The clock.")
+    _write(store, b.events)
+    rec = refresh_summary(store, "s1", ended=False)
+    assert (rec.extractor, rec.solution, rec.live, rec.through_seq) == ("llm", GOOD["solution"], True, 7)
+    assert rec.verification == Verification.TEST_VERIFIED
+    # new work: the narrative is outdated, rules take over, and the end pays for a new summary
+    b.edit("b.py").say("Changed b.")
+    _write(store, b.events)
+    rec = refresh_summary(store, "s1", ended=False)
+    assert (rec.extractor, rec.files, rec.through_seq) == ("heuristic", ["a.py", "b.py"], 9)
+    _write(store, b.end().events)
+    assert refresh_summary(store, "s1", ended=True).extractor == "llm" and len(client.calls) == 2
+
+
+# ---- extract_all as a backfill
+def test_backfill_keeps_live_flags_and_never_downgrades(store, with_llm):
+    _write(store, _llm_events(), 4)
+    refresh_summary(store, "s1", ended=False)
+    client = with_llm(PaidClient(GOOD))
+    (rec,) = extract_all(store, use_llm=True)
+    assert rec.extractor == "llm" and rec.live is True
+    (rec,) = extract_all(store, use_llm=True)
+    assert len(client.calls) == 1  # already current: not paid for twice
+    (rec,) = extract_all(store)
+    assert rec.extractor == "llm" and store.get_decision("s1").solution == GOOD["solution"]
+    # outdated, and the new call fails: the old Claude summary still stays
+    _write(store, Builder().prompt("x").say("x").edit("x").prompt("x").edit("late.py").events)
+    with_llm(FakeClient(exc=StatusError(500)))
+    (rec,) = extract_all(store, use_llm=True)
+    assert rec.extractor == "llm" and rec.through_seq == 4
+
+
+# ---- CLI
+def test_cli_extract_llm_needs_the_key(store, monkeypatch, capsys):
+    from team_memory import cli
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-ours")
+    assert cli.main(["--db", store.path, "extract", "--llm"]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and "TEAM_MEMORY_LLM_API_KEY" in out.err and "not-ours" not in out.err
+
+
+def test_cli_extract_llm_and_status(store, with_llm, capsys):
+    from team_memory import cli
+
+    _write(store, _llm_events())
+    assert cli.main(["--db", store.path, "llm-status"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status == {"enabled": False, "model": "claude-haiku-5-5", "month": llm_month(), "spent_usd": 0.0,
+                      "budget_usd": 5.0}
+    with_llm(PaidClient(GOOD))
+    assert cli.main(["--db", store.path, "extract", "--llm"]) == 0
+    assert "1 of them are Claude summaries" in capsys.readouterr().out
+    assert cli.main(["--db", store.path, "llm-status"]) == 0
+    text = capsys.readouterr().out
+    assert json.loads(text)["enabled"] is True and json.loads(text)["spent_usd"] == pytest.approx(0.0002)
+    assert "fake-key" not in text

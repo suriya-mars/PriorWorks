@@ -505,6 +505,133 @@ def test_new_activity_is_searchable_after_cache(tmp_path):
         store.close()
 
 
+# ------------------------------------------------------------- running sessions (PLAN §11.5)
+RUNNING = [
+    {"type": EventType.PROMPT, "content": "The zebra quantum exporter deadlocks. Use a queue or a lock?", "seq": 1},
+    {"type": EventType.FILE_EDIT, "content": "+ lock", "file_path": "app/zebra.py", "status": Status.OK, "seq": 2},
+    {"type": EventType.TEST_RUN, "content": "1 passed", "command": "pytest", "status": Status.OK, "seq": 3},
+    {"type": EventType.ASSISTANT, "content": "I recommend the zebra lock.", "seq": 4},
+]
+
+
+def _running(store, sid="s-run", dev="sunil", project="PaymentAPI", share="team", ts="2026-12-21T11:55:00+00:00"):
+    _session(store, sid, dev, project, share, started=ts, events=[{**e, "ts": ts} for e in RUNNING])
+
+
+@pytest.mark.parametrize("question,intent", [
+    ("How did Sunil fix the zebra quantum deadlock?", "problem_history"),
+    ("Has anyone already solved the zebra quantum deadlock?", "cross_developer"),
+    ("Why did we choose the zebra lock?", "decision_history"),
+    ("zebra quantum deadlock", "search"),
+])
+def test_running_session_is_answered_and_labelled(team_store, question, intent):
+    _running(team_store)
+    eng = SearchEngine(team_store, now=REF)
+    ans = eng.ask("rohit", question)
+    assert ans.intent == intent and ans.sessions == ["s-run"]
+    lines = ans.text.splitlines()
+    who = next(i for i, ln in enumerate(lines) if ln.startswith("- Who:"))
+    assert lines[who + 1] == ("- Status: still in progress, last update 2026-12-21 11:55 UTC (5 min ago); "
+                              "this can still change")
+    item = ans.data["results"][0]
+    assert item["in_progress"] is True and item["last_update"] == "2026-12-21T11:55:00+00:00"
+    assert team_store.get_decision("s-run") is None  # built on the fly, never stored
+    if intent == "cross_developer":
+        assert ans.text.startswith("Sunil is working on this now in [session:s-run].")
+
+
+def test_private_running_session_stays_hidden(team_store):
+    _running(team_store, "s-private", share="private")
+    _running(team_store, "s-other", dev="kavya", project="DataPipeline")
+    eng = SearchEngine(team_store, now=REF)
+    assert eng.ask("sunil", "zebra quantum deadlock").sessions == ["s-private"]  # the owner's call fills the cache
+    for q in ("How did Sunil fix the zebra quantum deadlock?", "Has anyone solved the zebra quantum deadlock?",
+              "Why did we choose the zebra lock?", "What did Sunil run today?", "Who edited app/zebra.py?",
+              "Compare Sunil and Kavya on the zebra lock"):
+        ans = eng.ask("rohit", q)
+        assert ans.sessions == [] and "s-private" not in ans.text and "s-other" not in ans.text, q
+    assert eng.problem_history("rohit", "zebra quantum deadlock") == []
+    assert eng.search("rohit", "zebra quantum deadlock") == []
+    assert eng._decision_for("rohit", "s-private") is None
+
+
+def test_unsharing_a_running_session_hides_it_at_once(team_store):
+    _running(team_store)
+    eng = SearchEngine(team_store, now=REF)
+    assert eng.ask("rohit", "zebra quantum deadlock").sessions == ["s-run"]
+    team_store.set_share("s-run", "private", "sunil")
+    assert eng.ask("rohit", "zebra quantum deadlock").sessions == []
+
+
+def test_running_session_picks_up_new_events_and_the_end(team_store):
+    _running(team_store)
+    eng = SearchEngine(team_store, now=REF)
+    assert eng.problem_history("rohit", "zebra quantum deadlock")[0]["verification"] == "test_verified"
+    team_store.add_event(Event(session_id="s-run", developer_id="sunil", project="PaymentAPI", content="+ x",
+                               type=EventType.FILE_EDIT, file_path="app/zebra.py", status=Status.OK))
+    item = eng.problem_history("rohit", "zebra quantum deadlock")[0]
+    assert item["in_progress"] and len(item["attempts"]) == 2
+    team_store.upsert_session(Session(id="s-run", developer_id="sunil", project="PaymentAPI",
+                                      ended_at="2026-12-21T11:59:00+00:00"))
+    ans = eng.ask("rohit", "zebra quantum deadlock")
+    assert "in progress" not in ans.text and ans.data["results"][0]["in_progress"] is False
+
+
+def test_never_closed_session_is_not_called_current(team_store):
+    _running(team_store, ts="2026-12-18T11:00:00+00:00")
+    ans = SearchEngine(team_store, now=REF).ask("rohit", "Has anyone already solved the zebra quantum deadlock?")
+    assert ans.text.startswith("Yes: Sunil worked on this") and "still in progress" not in ans.text
+    assert "- Status: session was never closed; last update 2026-12-18 11:00 UTC (3 days ago)" in ans.text
+
+
+def test_stored_live_record_is_labelled_in_related_lines_and_compare(team_store):
+    for sid, dev, live in (("s-a", "sunil", False), ("s-b", "anjali", True)):
+        _session(team_store, sid, dev, "PaymentAPI")
+        team_store.upsert_decision(_record(sid, dev, "PaymentAPI", Verification.TEST_VERIFIED, live=live))
+    eng = SearchEngine(team_store, now=datetime.now(timezone.utc))
+    ans = eng.ask("rohit", "zebra quantum widget exporter")
+    assert ans.sessions == ["s-a", "s-b"] and "- Status:" not in ans.text
+    assert "(verification level: test_verified) (in progress)" in ans.text
+    ans = eng.ask("rohit", "Compare Sunil and Anjali on the zebra quantum widget exporter")
+    assert "### Anjali (in progress)" in ans.text and "### Sunil\n" in ans.text
+    assert "Anjali = test_verified (in progress)" in ans.text and ans.text.count("- Status: still in progress") == 1
+
+
+# --------------------------------------------------------------------- size caps (PLAN §11.5)
+def test_record_block_caps(team_store):
+    _session(team_store, "s-big", "sunil", "PaymentAPI")
+    rec = _record("s-big", "sunil", "PaymentAPI", Verification.COMMITTED, [f"c{i:06d}" for i in range(1, 31)])
+    rec.files = [f"app/f{i}.py" for i in range(1, 41)]
+    rec.attempts = [Attempt(f"try number {i}", "succeeded" if i in (5, 9) else "failed", [i],
+                            [f"a{j}.py" for j in range(7)]) for i in range(1, 21)]
+    team_store.upsert_decision(rec)
+    text = SearchEngine(team_store, now=REF).ask("rohit", "zebra quantum widget exporter").text
+    shown = [int(m) for m in re.findall(r"^  (\d+)\. \[", text, re.M)]
+    assert shown == [1, 2, 9, 16, 17, 18, 19, 20]
+    assert "  ... 12 more attempts not shown (11 failed)" in text
+    assert "a4.py, +2 more)" in text and "a5.py" not in text
+    assert "`app/f15.py`, +25 more" in text and "app/f16.py" not in text
+    assert "c000030, +20 more" in text and "c000020" not in text
+
+
+def test_eight_attempts_are_all_shown():
+    from team_memory.search import pick_attempts
+    assert pick_attempts(["failed"] * 8) == list(range(8))
+    assert pick_attempts(["failed"] * 9) == [0, 1, 4, 5, 6, 7, 8]
+
+
+def test_activity_lists_only_the_newest(team_store):
+    base = datetime(2026, 12, 20, 10, tzinfo=timezone.utc)
+    _session(team_store, "s-many", "sunil", "PaymentAPI", events=[
+        {"type": EventType.COMMAND, "command": f"step-{i:03d}", "status": Status.OK,
+         "ts": (base + timedelta(seconds=i)).isoformat()} for i in range(1, 521)])
+    eng = SearchEngine(team_store, now=REF)
+    ans = eng.ask("rohit", "What commands did Sunil run yesterday?")
+    assert ans.text.count("`step-") == 60 and "step-520" in ans.text and "step-461" in ans.text
+    assert "step-460" not in ans.text and "at least 440 earlier ones are not shown" in ans.text
+    assert "at least 500 command(s)" in ans.text
+
+
 # ------------------------------------------------------------------------------- latency
 def test_latency_sanity(engine):
     questions = [
@@ -540,3 +667,67 @@ def test_each_ask_is_one_search_ask_root(engine):
         assert roots[-1].user_id == who and roots[-1].output["intent"] == ans.intent
         assert roots[-1].metadata["result_count"] == len(ans.sessions)
     assert any(s.name == "search.rank" for s in rec.descendants(rec.roots()[0]))
+
+
+# ------------------------------------------------------------------ exact dates and the team's time zone (§11.8)
+def _dated(store):
+    """Rohit: one command at 20:00 UTC on 12 December (= 01:30 on the 13th in India), one on the 13th, one on the 14th."""
+    for dev in ("rohit", "priya", "kavya"):
+        store.add_developer(dev, dev.title())
+    for dev in ("rohit", "priya"):
+        store.add_member("PaymentAPI", dev)
+    store.add_member("DataPipeline", "kavya")
+    _session(store, "s-dated", "rohit", "PaymentAPI", started="2026-12-12T20:00:00+00:00", events=[
+        {"seq": 1, "type": EventType.COMMAND, "command": "echo late-12", "status": Status.OK,
+         "ts": "2026-12-12T20:00:00+00:00"},
+        {"seq": 2, "type": EventType.COMMAND, "command": "echo noon-13", "status": Status.OK,
+         "ts": "2026-12-13T12:00:00+00:00"},
+        {"seq": 3, "type": EventType.COMMAND, "command": "echo noon-14", "status": Status.OK,
+         "ts": "2026-12-14T12:00:00+00:00"}])
+    return SearchEngine(store, now=REF)
+
+
+@pytest.mark.parametrize("question", [
+    "What did Rohit do on 13th December?", "Show me Rohit's session on 13 December",
+    "What was Rohit working on on 2026-12-13?", "What commands did Rohit run on 13/12/2026?",
+    "Rohit, December 13th",
+])
+def test_exact_date_answers_only_that_day(store, question):
+    ans = _dated(store).ask("priya", question)
+    assert ans.intent == "activity" and "on 13 December 2026 (2026-12-13)" in ans.text
+    assert "noon-13" in ans.text and "late-12" not in ans.text and "noon-14" not in ans.text
+    assert ans.data["question"] == question and "Times are UTC" in ans.text
+
+
+def test_exact_date_in_the_team_zone(store, monkeypatch):
+    monkeypatch.setenv("TEAM_MEMORY_TIMEZONE", "Asia/Kolkata")
+    eng = _dated(store)
+    ans = eng.ask("priya", "What did Rohit do on 13th December?")
+    assert "- 01:30 `echo late-12`" in ans.text and "- 17:30 `echo noon-13`" in ans.text
+    assert "noon-14" not in ans.text and "Times are Asia/Kolkata" in ans.text
+    got = eng.developer_activity("priya", "rohit", since="2026-12-13", until="2026-12-13")
+    assert [e.seq for e in got] == [1, 2]
+
+
+def test_exact_date_range(store):
+    ans = _dated(store).ask("priya", "What did Rohit do between 13 and 14 December?")
+    assert "noon-13" in ans.text and "noon-14" in ans.text and "late-12" not in ans.text
+
+
+def test_exact_date_keeps_privacy(store):
+    ans = _dated(store).ask("kavya", "What did Rohit do on 13th December?")
+    assert ans.sessions == [] and "No activity from Rohit" in ans.text and "echo" not in ans.text
+
+
+def test_date_in_another_kind_of_question_is_reported_as_not_applied(engine):
+    ans = engine.ask("priya", "Why did Sunil choose JWT on 13 December?")
+    assert ans.intent != "activity" or "2026-12-13" in ans.text
+    ans = engine.ask("priya", "Has anyone already solved the database connection timeout before 13 December?")
+    assert ans.intent == "cross_developer" and "Not limited to the date you named" in ans.text
+
+
+def test_relative_days_follow_the_team_zone(seeded, monkeypatch):
+    monkeypatch.setenv("TEAM_MEMORY_TIMEZONE", "Asia/Kolkata")
+    since, until, _ = SearchEngine(seeded, now=REF)._time_window("yesterday")
+    assert since.astimezone(timezone.utc).isoformat() == "2026-12-19T18:30:00+00:00"
+    assert until - since == timedelta(days=1)
