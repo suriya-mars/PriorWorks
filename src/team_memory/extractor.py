@@ -27,7 +27,7 @@ from typing import Any
 from . import config, observability
 from .models import Attempt, DecisionRecord, Event, EventType, Outcome, Session, Status, Verification, utcnow
 from .redact import redact_text
-from .store import ResolveDecision, StoreAPI
+from .store import StoreAPI
 
 MAX_TRANSCRIPT_CHARS = 240_000  # keeps Haiku 5.5 under its 100K-token price step
 LLM_TIMEOUT_S = 35.0            # the SessionEnd hook has 60 s
