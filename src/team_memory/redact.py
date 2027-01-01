@@ -4,6 +4,9 @@ Session text routinely contains credentials pasted into prompts, tokens echoed b
 commands, and connection strings in config edits. Redaction is deliberately
 aggressive on known secret formats and conservative on generic assignments
 (code references such as `settings.SECRET_KEY` or `get_token(user)` are left alone).
+
+The collector redacts whole command outputs, so every pattern must stay fast on long text: no
+unbounded prefix that is rescanned from each word (`\b[a-z-]*password` is quadratic on `a-a-a-...`).
 """
 
 from __future__ import annotations
@@ -17,9 +20,11 @@ from dataclasses import dataclass, field
 # letter/digit so substrings of words (`task-...`, `desk_test_...`) stay untouched.
 _TB = r"(?<![A-Za-z0-9])"
 
-# (kind, pattern, group-to-replace or 0 for whole match)
+# (kind, pattern, group-to-replace or 0 for whole match). A match without its group is left as it is:
+# private_key and jwt use that to step over an unfinished candidate once, not once per inner prefix.
 _PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
-    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), 0),
+    ("private_key", re.compile(r"(-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)"
+                               r"|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*+"), 1),
     ("anthropic_key", re.compile(_TB + r"sk-ant-[A-Za-z0-9_\-]{16,}"), 0),
     ("stripe_key", re.compile(_TB + r"(?:sk|rk|pk)_(?:live|test)_[A-Za-z0-9]{10,}"), 0),
     ("stripe_webhook_secret", re.compile(_TB + r"whsec_[A-Za-z0-9]{10,}"), 0),
@@ -28,18 +33,21 @@ _PATTERNS: list[tuple[str, re.Pattern[str], int]] = [
     ("github_token", re.compile(_TB + r"(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,})"), 0),
     ("slack_token", re.compile(_TB + r"xox[abprs]-[A-Za-z0-9\-]{10,}"), 0),
     ("google_api_key", re.compile(_TB + r"AIza[0-9A-Za-z_\-]{35}\b"), 0),
-    ("jwt", re.compile(_TB + r"eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}"), 0),
+    ("jwt", re.compile(_TB + r"(?:(eyJ[A-Za-z0-9_\-]{8,}+\.eyJ[A-Za-z0-9_\-]{8,}+\.[A-Za-z0-9_\-]{8,})"
+                             r"|eyJ[A-Za-z0-9_\-]*+)"), 1),
     ("bearer_token", re.compile(r"(?i)\bbearer\s+([A-Za-z0-9_\-\.=]{20,})"), 1),
-    ("url_credentials", re.compile(r"(?i)\b([a-z][a-z0-9+\-.]*://[^\s:/@]+):([^\s@/]+)@"), 2),
-    ("email", re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"), 0),
+    ("url_credentials", re.compile(r"(://[^\s:/@]+):([^\s@/]+)@"), 2),
+    ("email", re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]++@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b"), 0),
 ]
 
-# key = value assignments with a secret-sounding key
+# key = value assignments with a secret-sounding key. Matching starts at the secret word itself, so any
+# prefix (`PROD_DB_password=`) is allowed and stays in the text. A name with no value after it is stepped
+# over whole (groups 2-4 unset), so `token-token-token-...` is scanned once.
 _ASSIGNMENT = re.compile(
     r"""(?ix)
-    \b([a-z0-9_\-]*(?:password|passwd|pwd|secret|token|api[_\-]?key|access[_\-]?key|client[_\-]?secret)[a-z0-9_\-]*)
-    (\s*["']?\s*[:=]\s*)
-    (["']?)([^\s"',;]{6,})\3
+    ((?:password|passwd|pwd|secret|token|api[_\-]?key|access[_\-]?key|client[_\-]?secret)[a-z0-9_\-]*+)
+    (?:(\s*(?:["']\s*)?[:=]\s*)
+    (["']?)([^\s"',;]{6,})\3)?
     """
 )
 # values that are code references, not literal secrets
@@ -79,6 +87,8 @@ def redact(text: str | None) -> RedactionResult:
     out = text
     for kind, pattern, group in _PATTERNS:
         def _sub(m: re.Match[str], kind: str = kind, group: int = group) -> str:
+            if m.group(group) is None:
+                return m.group(0)
             kinds.append(kind)
             if group == 0:
                 return f"[REDACTED:{kind}]"
@@ -90,7 +100,7 @@ def redact(text: str | None) -> RedactionResult:
 
     def _sub_assign(m: re.Match[str]) -> str:
         value = m.group(4)
-        if _looks_like_code(value):
+        if value is None or _looks_like_code(value):
             return m.group(0)
         kinds.append("assignment")
         return f"{m.group(1)}{m.group(2)}{m.group(3)}[REDACTED:secret]{m.group(3)}"

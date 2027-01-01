@@ -1,6 +1,8 @@
 import io
 import json
 
+import pytest
+
 from team_memory import collector, dummy_data
 from team_memory.collector import classify_command, handle_hook, load_dummy_sessions
 from team_memory.models import EventType, Status
@@ -72,6 +74,53 @@ def test_redaction_before_storage(store):
     blob = repr([e.to_dict() for e in store.get_events("s1")])
     assert "sk_live_51" not in blob and "ghp_aB3" not in blob
     assert store.get_events("s1")[0].meta["redactions"]
+
+
+_TOKEN = "ghp_aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5"
+_KEY = "-----BEGIN RSA PRIVATE KEY-----\n" + "\n".join(f"KEYBODY{i:04d}" for i in range(40)) + \
+       "\n-----END RSA PRIVATE KEY-----"
+
+
+def _payload(kind, text):
+    if kind == "bash":
+        return {"hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "cat log"},
+                "tool_response": {"stdout": text, "stderr": ""}}
+    if kind == "bash_failed":
+        return {"hook_event_name": "PostToolUseFailure", "tool_name": "Bash", "tool_input": {"command": "cat log"},
+                "error": text}
+    if kind == "error":
+        return {"hook_event_name": "PostToolUseFailure", "tool_name": "WebFetch", "tool_input": {}, "error": text}
+    if kind == "stop":
+        return {"hook_event_name": "Stop", "last_assistant_message": text}
+    tool_input = {
+        "Write": {"content": text},
+        "Edit": {"old_string": "", "new_string": text},
+        "MultiEdit": {"edits": [{"old_string": "", "new_string": text}]},
+        "NotebookEdit": {"new_source": text},
+    }[kind]
+    return {"hook_event_name": "PostToolUse", "tool_name": kind, "tool_input": {"file_path": "a.txt", **tool_input}}
+
+
+@pytest.mark.parametrize("kind,limit", [
+    ("bash", 4000), ("bash_failed", 4000), ("error", 4000), ("stop", 4000),
+    ("Write", 1500), ("Edit", 1500), ("MultiEdit", 1500), ("NotebookEdit", 1500)])
+@pytest.mark.parametrize("secret,pieces", [(_TOKEN, ["aB3dE5gH", "A9cE1gI3"]), (_KEY, ["KEYBODY"])])
+@pytest.mark.parametrize("side", ["head", "tail"])
+def test_secret_on_the_clip_boundary_is_redacted(store, kind, limit, secret, pieces, side):
+    near, far = "x " * (limit // 4 - len(secret) // 4), "y " * limit  # the cut falls inside the secret
+    text = f"{near} {secret} {far}" if side == "head" else f"{far} {secret} {near}"
+    [ev] = _hook(store, **_payload(kind, text))
+    assert "[truncated]" in ev.content and len(ev.content) < limit + 50
+    assert not [p for p in pieces if p in ev.content]
+    assert ev.meta["redactions"]
+
+
+def test_file_and_transcript_paths_are_redacted(store):
+    _hook(store, hook_event_name="PostToolUse", tool_name="Write", transcript_path=f"C:/t/{_TOKEN}.jsonl",
+          tool_input={"file_path": f"C:\\work\\rohit\\PaymentAPI\\conf\\{_TOKEN}.txt", "content": "x"})
+    [ev] = store.get_events("s1")
+    assert ev.file_path == "conf/[REDACTED:github_token].txt" and ev.meta["redactions"] == ["github_token"]
+    assert _TOKEN not in store.get_session("s1").transcript_path
 
 
 def test_team_full_records_nothing(team_store):
