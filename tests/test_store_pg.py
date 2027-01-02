@@ -207,6 +207,23 @@ def test_process_cap_race(pg_url, schema, store):
     assert store.team_size() == 20
 
 
+def test_event_versions_uses_the_seq_index(pg_url, schema, team_store):
+    with team_store._conn() as conn:
+        for i in range(40):
+            _session(team_store, f"s{i}", "rohit")
+        conn.execute("INSERT INTO events (session_id, developer_id, project, seq, ts, type, content) "
+                     "SELECT 's' || (g % 40), 'rohit', 'PaymentAPI', g, now(), 'prompt', repeat('x', 300) "
+                     "FROM generate_series(1, 8000) g")
+        team_store.analyze()
+        before = team_store.event_versions("priya")
+        plan = "\n".join(r["QUERY PLAN"] for r in conn.execute(
+            "EXPLAIN SELECT s.id, COALESCE((SELECT e.id FROM events e WHERE e.session_id = s.id "
+            f"ORDER BY e.seq DESC LIMIT 1), 0) FROM sessions s WHERE {team_store.visible_sql()}",
+            {"requester": "priya"}))
+    assert len(before) == 40 and all(before.values())
+    assert "events_session_id_seq_key" in plan and "Seq Scan on events" not in plan, plan
+
+
 def test_raw_sql_insert_beyond_cap_hits_trigger(pg_url, schema, team_store):
     with psycopg.connect(pg_url, autocommit=True) as conn:
         with pytest.raises(psycopg.errors.CheckViolation):

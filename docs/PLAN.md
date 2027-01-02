@@ -1289,6 +1289,54 @@ caps; paging. `eval_mcp_server`: `max_tool_chars` <= 24000 over every tool on a 
   unknown name stops the MCP server and `ask` with a message; the collector does not use the setting.
 - `eval_mcp_server`: `exact_date_ok` == 1.0 (8 spellings, UTC and Asia/Kolkata, expected events from raw timestamps).
 
+### 11.9 Reading a long session: solution first, page cap, record once, faster reads
+Overrides §11.6 and §11.8 where they differ. Build order: `store`, `store_pg`, `search`, `mcp_server`.
+
+**Store (both backends + `StoreAPI`; no schema change, no migration)**
+- `get_events(session_id, from_seq: int | None = None, limit: int | None = None)`: same order (seq); both filters run in
+  SQL. Called without them it behaves as today. Unfiltered getter: callers still gate it with `can_view`.
+- `count_events(session_id) -> int`: unfiltered like `get_events`.
+- `event_versions(requester) -> dict[str, int]`: for every session visible to the requester (`visible_sql()` in the same
+  statement) the `id` of its event with the highest seq; 0 without events. Must use the `(session_id, seq)` index per
+  session, not scan `events`. Event ids are never reused (AUTOINCREMENT / IDENTITY), so a session that was deleted and
+  recorded again gets a new value. Not detected: an event inserted below the highest seq (the collector only appends).
+
+**Search**
+- The cached event words and on-the-fly records are kept per session with the version they were built from
+  `(event version, title)`, and rebuilt only when that differs. `stats()` is no longer called per query.
+- The cache is read only for sessions in the requester's current visible list, as today. Keep memory bounded.
+- Rankings and answers are identical to today's.
+
+**MCP `get_session_timeline(session_id, from_seq=1, limit=50, include_decision=False)`**
+- Reads only the page (`limit + 1` rows) and `count_events`; `total_events`, `next_seq`, clipping and the size cap are
+  unchanged.
+- **Record once:** the first page of a session carries the full `session` and `decision`. Later pages carry `session` with
+  only `id`, `title`, `in_progress`, no `decision` key, and a `decision_note`: the record is unchanged since it was sent;
+  call with `include_decision=true` if you do not have it. "Unchanged" = same SHA-256 of the whole record's JSON, compared
+  on every call, so a live update or a Claude rewrite sends it again. Sent again too after `include_decision=true`, and
+  after 10 minutes without reading that session. Without a record: `decision: null`, never the note.
+- **Page cap:** `MAX_SESSION_PAGES = 10` per session and `MAX_TOTAL_PAGES = 20` over all sessions, per MCP server process.
+  A session's count is forgotten 10 minutes after its last page was served (the total is the sum of the counts still
+  remembered). A refused call reads no event content, and neither counts nor extends the 10 minutes.
+- **Always open, also past the cap:** (a) the end: `from_seq` within the last `END_EVENTS = 50` events; (b) a small jump:
+  `limit <= JUMP_EVENTS = 15` and `from_seq <= seq < from_seq + limit` for an event cited in the record *as Claude sees it*
+  (the evidence lists after `_shorten_lists`, including those of the attempts shown; the full lists of a long session
+  cite nearly every event, which would make the cap meaningless).
+- Jumps (b) do not count toward the cap. Every page, jumps included, still counts toward the §11.8 reminder.
+- A refused call returns `events: []`, `page_limit_reached: true`, `total_events`, `session` (id, title, in_progress) and a
+  `note`: answer with what you have and say what is missing, or ask the user for a narrower question; the cited solution
+  and test events (their numbers) and the end (its first seq) can still be opened. No `next_seq`. Not a tool error.
+- Permission is checked first: a hidden session gives the same error as today and never counts.
+- Instructions: after the summary, open the events cited for the solution and verification first (usually near the end);
+  do not start at event 1. Name the cap.
+
+**Evals:** `timeline_paging_ok` keeps its meaning (every event once by following `next_seq`); it lifts the cap for that
+loop. New in `eval_mcp_server`: `page_cap_ok` == 1.0 (300-round session: reading on is refused after 10 pages, 20 over
+several sessions; the end and the cited solution / verification events open afterwards), `record_resend_ok` == 1.0 (sent
+once; sent again when changed, when asked for, and after 10 minutes). New in `eval_search`: `cache_equals_fresh` == 1.0
+(after adding events, sharing, unsharing, deleting and re-recording sessions, a long-lived engine answers exactly like
+a new one).
+
 Known: on this laptop `eval_observability` misses its speed checks `collector_process_added_p95_ms` and
 `mcp_added_p95_ms_hung_backend` on unchanged code too. Report them; do not touch those thresholds.
 

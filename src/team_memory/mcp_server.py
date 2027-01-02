@@ -13,6 +13,9 @@ projects. Private sessions of others and other projects are never returned.
 Every tool result is at most MAX_TOOL_CHARS long (PLAN §11.6). A result that is too large first loses the
 middle of long lists inside records (`<name>_omitted` says how many), then the end of long strings, then
 trailing items; it always stays valid JSON and says how to get the rest.
+
+get_session_timeline sends a session's decision record once and gives out a limited number of pages; the end
+of a session and the events its record cites always open (PLAN §11.9).
 """
 
 from __future__ import annotations
@@ -23,7 +26,9 @@ import json
 import os
 import re
 import sys
+import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -45,10 +50,14 @@ MAX_ACTIVITY_OUTPUT = 600     # per command output in get_developer_activity
 MAX_PAGE = 100
 PAGES_BEFORE_NOTICE = 5       # timeline pages of one session
 PAGES_FORGOTTEN_AFTER = 600   # seconds without reading that session: a new question
+MAX_SESSION_PAGES = 10        # pages of one session ...
+MAX_TOTAL_PAGES = 20          # ... and of all sessions read lately, per server process
+END_EVENTS = 50               # the last events of a session always open
+JUMP_EVENTS = 15              # so does a page this small that holds an event cited in the record
 _MAIN_LISTS = ("results", "events", "matches", "decisions", "sessions", "members")
 _ID_KEYS = frozenset({"session_id", "developer_id", "trace_id", "id"})
 
-INSTRUCTIONS = """\
+INSTRUCTIONS = f"""\
 Team Memory holds your team's Claude Code development history: problems, what was tried, what failed,
 decisions, fixes, files, commits and test evidence, for every teammate who shares their sessions.
 
@@ -67,11 +76,13 @@ what is missing.
 
 Reading a session costs tokens, so read as little as answers the question:
 1. Start from the summary (ask_team_memory or get_problem_history). It is often enough.
-2. Need the evidence behind a citation? [session:S #120] means event 120 of session S: call
+2. Need the evidence? Open the events cited for the solution and the verification first; they are usually near
+   the end. Do not start at event 1. [session:S #120] means event 120 of session S: call
    get_session_timeline(S, from_seq=115, limit=15) around it, or from_seq=120, limit=1 for that event in full.
-   Do not read from the start to get there.
-3. Continue with from_seq = next_seq only while the answer is still missing. Read a whole session only if the
-   user asks for all of it.
+3. Continue with from_seq = next_seq only while the answer is still missing. You get at most {MAX_SESSION_PAGES} pages of
+   one session and {MAX_TOTAL_PAGES} over all sessions. After that only the end of a session and the events its record
+   cites still open: answer with what you have and say what is missing.
+4. The decision record comes with the first page of a session only. Later pages say so in "decision_note".
 """
 
 
@@ -178,16 +189,16 @@ def _fit_text(text: str, footer: str) -> str:
     return (head[:end] if end > 0 else head).rstrip() + note + footer
 
 
-def _timeline_page(session: dict[str, Any], decision: dict[str, Any] | None, events: list[Any], from_seq: int,
-                   limit: int, notice: str | None = None) -> dict[str, Any]:
-    """One page of `events` (ordered by seq). `next_seq` is the first event not returned, so no event is
-    skipped when a page holds fewer events than asked for."""
+def _timeline_page(head: dict[str, Any], rest: list[Any], total: int, limit: int,
+                   notice: str | None = None) -> dict[str, Any]:
+    """One page: `head` (session and decision, or its note) and up to `limit` events of `rest`, which are the
+    next `limit + 1` events by seq. `next_seq` is the first event not returned, so no event is skipped when a
+    page holds fewer events than asked for."""
     cap = MAX_TOOL_CHARS - _TRACE_ROOM
-    rest = [e for e in events if e.seq >= from_seq]
     page = [_event_dict(e, MAX_TOOL_CHARS if limit == 1 else MAX_EVENT_CONTENT) for e in rest[:limit]]
 
     def build() -> dict[str, Any]:
-        out = {"session": session, "decision": decision, "total_events": len(events),
+        out = {**head, "total_events": total,
                "next_seq": rest[len(page)].seq if len(page) < len(rest) else None, "events": page}
         if len(page) < min(limit, len(rest)):
             out |= {"truncated": True, "note": "Fewer events than asked for, to fit. Continue with from_seq=next_seq."}
@@ -197,11 +208,13 @@ def _timeline_page(session: dict[str, Any], decision: dict[str, Any] | None, eve
 
     if _size(build()) <= cap:
         return build()
-    session, decision = _clip_strings(session, 300), _shorten_lists(decision)
-    for clip in (500, 250, 100):
-        if _size(decision) <= cap // 3:
-            break
-        decision = _clip_strings(decision, clip)
+    head = {**head, "session": _clip_strings(head["session"], 300)}
+    if head.get("decision"):
+        head["decision"] = _shorten_lists(head["decision"])
+        for clip in (500, 250, 100):
+            if _size(head["decision"]) <= cap // 3:
+                break
+            head["decision"] = _clip_strings(head["decision"], clip)
     while len(page) > 1 and _size(build()) > cap:
         page.pop()
     if _size(build()) > cap:  # a single event: keep as much of its text as fits
@@ -238,6 +251,26 @@ def _cited_sessions(obj: Any, limit: int = 20) -> list[str]:
     return out[:limit]
 
 
+def _cited(record: dict[str, Any] | None) -> tuple[set[int], list[int]]:
+    """(every event, the solution and verification events) cited in the record as Claude sees it: the full
+    lists of a long session cite nearly all of its events."""
+    shown = _shorten_lists(record or {})
+    lists = shown.get("evidence") or {}
+    proof = {seq for key in ("solution", "verification") for seq in lists.get(key) or []}
+    every = {seq for seqs in lists.values() for seq in seqs}
+    every.update(seq for a in shown.get("attempts") or [] for seq in a.get("evidence") or [])
+    return every, sorted(proof)
+
+
+@dataclass
+class _Reading:
+    """What this server process has sent of one session."""
+    last: float = 0.0          # when its last page was served
+    pages: int = 0             # for the reminder
+    counted: int = 0           # for the page cap: jumps to cited events are free
+    record: str | None = None  # SHA-256 of the decision record that was sent
+
+
 # body(trace_id) -> (result, result_count, object holding "verification" values, cited session ids or None)
 ToolBody = Callable[[str | None], tuple[Any, int, Any, list[str] | None]]
 
@@ -256,14 +289,25 @@ def build_server(store: StoreAPI | None = None, requester: str | None = None,
     # one stdio server = one Claude Code session (PLAN §10.3)
     mcp_session = f"mcp:{requester}:{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}:{os.getpid()}"
 
-    pages_read: dict[str, tuple[int, float]] = {}  # session id -> (pages read in a row, when)
+    readings: dict[str, _Reading] = {}  # by session id
+    readings_lock = threading.Lock()    # tools run in worker threads
 
-    def page_notice(session_id: str) -> str | None:
-        """Count this page; from the 5th page of one session on, a reminder. Never a limit."""
+    def take_page(session_id: str, always_open: bool, free: bool) -> _Reading | None:
+        """Count one page of a session, or None if the page cap is reached (which counts nothing)."""
         now_s = time.monotonic()
-        count, last = pages_read.get(session_id, (0, now_s))
-        count = count + 1 if now_s - last <= PAGES_FORGOTTEN_AFTER else 1
-        pages_read[session_id] = (count, now_s)
+        for sid in [s for s, r in readings.items() if now_s - r.last > PAGES_FORGOTTEN_AFTER]:
+            del readings[sid]
+        reading = readings.get(session_id) or _Reading()
+        if not always_open and (reading.counted >= MAX_SESSION_PAGES
+                                or sum(r.counted for r in readings.values()) >= MAX_TOTAL_PAGES):
+            return None
+        reading.last, reading.pages = now_s, reading.pages + 1
+        reading.counted += not free
+        readings[session_id] = reading
+        return reading
+
+    def page_notice(count: int) -> str | None:
+        """From the 5th page of one session on, a reminder. Never a limit."""
         if count < PAGES_BEFORE_NOTICE:
             return None
         return (f"You have read {count} pages of this session. Is this enough to answer? If so, stop here; if not, "
@@ -400,28 +444,55 @@ def build_server(store: StoreAPI | None = None, requester: str | None = None,
                    how="Sessions are most recent first; use a longer path, or get_session_timeline for one session.")
 
     @mcp.tool()
-    def get_session_timeline(session_id: str, from_seq: int = 1, limit: int = 50) -> dict[str, Any]:
+    def get_session_timeline(session_id: str, from_seq: int = 1, limit: int = 50,
+                             include_decision: bool = False) -> dict[str, Any]:
         """The recorded evidence (redacted events in order) of one session you are allowed to see, one page
         at a time (limit 1..100 events from from_seq). To check a citation [session:S #120], start near it
         (from_seq=115, limit=15) instead of at 1. Continue with from_seq = next_seq only while you still need
         more; null means the end. Long event content is clipped (content_truncated); limit=1 returns that one
-        event in full."""
+        event in full. The decision record comes with the first page only, and again when it changed;
+        include_decision=true sends it once more. The number of pages is limited (page_limit_reached)."""
         def body(trace_id: str | None):
             if not store.can_view(requester, session_id):
                 return {"error": f"session {session_id!r} not found or not shared with you"}, 0, None, None
+            first, size = max(1, min(from_seq, 2**31)), max(1, min(limit, MAX_PAGE))
             session = store.get_session(session_id)
             decision = store.get_decision(session_id)
-            result = _timeline_page(
-                {"id": session.id, "developer_id": session.developer_id, "project": session.project,
-                 "started_at": session.started_at, "ended_at": session.ended_at,
-                 "share": session.share, "title": session.title,
-                 "in_progress": decision.live if decision else session.ended_at is None},
-                decision.to_dict() if decision else None,
-                store.get_events(session_id), from_seq, max(1, min(limit, MAX_PAGE)),
-                page_notice(session_id))
+            record = decision.to_dict() if decision else None
+            brief = {"id": session.id, "title": session.title,
+                     "in_progress": decision.live if decision else session.ended_at is None}
+            total = store.count_events(session_id)
+            end = max(1, total - END_EVENTS + 1)  # seqs count up from 1
+            cited, proof = _cited(record)
+            jump = size <= JUMP_EVENTS and any(first <= seq < first + size for seq in cited)
+            digest = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+            with readings_lock:
+                reading = take_page(session_id, always_open=jump or first >= end, free=jump)
+                if reading is not None:
+                    pages, sent = reading.pages, reading.record == digest
+                    reading.record = digest
+            if reading is None:
+                seqs = ", ".join(f"#{s}" for s in proof)
+                open_events = (f"the events cited for the solution and the verification ({seqs}), "
+                               f"with limit={JUMP_EVENTS} or less, and " if proof else "")
+                return {"session": brief, "total_events": total, "events": [], "page_limit_reached": True, "note": (
+                    "Page limit reached. Answer with what you have and say what is missing, or ask the user for a "
+                    f"narrower question. You can still open {open_events}the end of the session (from_seq={end} or "
+                    "later).")}, 0, None, [session.id]
+            if sent and not include_decision:
+                head = {"session": brief}
+                head |= {"decision": None} if record is None else {"decision_note": (
+                    "The decision record is unchanged since it was sent to you. If you do not have it, call again "
+                    "with include_decision=true.")}
+            else:
+                head = {"session": {"id": session.id, "developer_id": session.developer_id, "project": session.project,
+                                    "started_at": session.started_at, "ended_at": session.ended_at,
+                                    "share": session.share, "title": session.title,
+                                    "in_progress": brief["in_progress"]}, "decision": record}
+            result = _timeline_page(head, store.get_events(session_id, first, size + 1), total, size, page_notice(pages))
             return result, len(result["events"]), None, [session.id]
-        return run("get_session_timeline", {"session_id": session_id, "from_seq": from_seq, "limit": limit}, body,
-                   how="Use a smaller limit.")
+        return run("get_session_timeline", {"session_id": session_id, "from_seq": from_seq, "limit": limit,
+                                            "include_decision": include_decision}, body, how="Use a smaller limit.")
 
     @mcp.tool()
     def share_session(session_id: str, share: str) -> dict[str, Any]:

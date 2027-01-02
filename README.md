@@ -109,7 +109,14 @@ Set `TEAM_MEMORY_TIMEZONE` (for example `Asia/Kolkata`) to the same value for th
 
 ### Long sessions and token use
 
-Every tool result is limited to 24,000 characters (about 6,000 tokens). Questions are answered from the summary, not the whole transcript. `get_session_timeline` returns one page at a time, and Claude is told to jump straight to a cited event and to stop once it has the answer. After 5 pages of one session the result carries a reminder. There is no hard limit on the number of calls.
+Every tool result is limited to 24,000 characters (about 6,000 tokens). Questions are answered from the summary, not the whole transcript. `get_session_timeline` returns one page at a time, and Claude is told to open the events cited for the solution and its tests first, usually near the end, and to stop once it has the answer.
+
+- **Page limit:** 10 pages of one session, and 20 over all sessions. From the 5th page of a session the result carries a reminder. A session's count is forgotten 10 minutes after its last page.
+- **Always open, even past the limit:** the last 50 events of a session, and the events cited in its summary (up to 15 events at a time). When the limit is reached, Claude is told the numbers of the solution and test events and where the end starts, and to say what is missing from its answer.
+- **The summary is sent once**, with the first page of a session, and again only if it changed, if Claude asks for it, or after 10 minutes.
+- **Speed:** a new event makes the next question re-read only that session. On a synthetic team with 100 sessions of 300 events, a question right after a new event went from 1.5-1.8 s to 0.07-0.12 s on a laptop. The first question after Claude Code starts still reads everything (about 2.5 s there).
+
+The limit covers only `get_session_timeline`. So a very long session can't be read from start to end in one go, and other tools such as `get_developer_activity` have no limit on the number of calls.
 
 ### Observability (optional, admin-only)
 
@@ -179,7 +186,7 @@ Every pull request and every push to `main` runs [`ci.yml`](.github/workflows/ci
 
 ## Results
 
-Full gate (`module_gate.py run --all`), 2026-12-31, against a live PostgreSQL 17.12 + pgvector 1.0.0 container: **625 unit tests pass; every eval passes across all 12 modules.** The timing figures in the table are from 2026-12-22.
+Full gate (`module_gate.py run --all`), 2027-01-01, against a live PostgreSQL 17.12 + pgvector 1.0.0 container: **644 unit tests pass; every eval passes across all 12 modules.** The timing figures in the table are from 2026-12-22.
 
 | Eval | Key metrics |
 |---|---|
@@ -189,7 +196,7 @@ Full gate (`module_gate.py run --all`), 2026-12-31, against a live PostgreSQL 17
 | extractor | problem 1.0, failed attempts 1.0, verification 1.0 with **0 overclaims**, solution 0.923 (1 miss, see below) |
 | search (tuned set, 29 q) | recall@3 1.0, MRR 1.0, intent 1.0, facts 1.0, 0 leaks, honesty 1.0, p95 3.2 ms |
 | search (held-out, 24 q) | recall@3 **0.85 → 1.0**, MRR 0.825 → 0.975, facts 0.81 → 0.95; abstention and near-miss rejection 1.0 both times |
-| mcp_server | all 7 workflow questions from the product brief pass; structured tools 1.0; 0 privacy/secret leaks; 0 tool errors; largest result 23,799 characters on 300-round sessions; running sessions answered 1.0 with 0 leaks; exact dates 1.0 in two time zones |
+| mcp_server | all 7 workflow questions from the product brief pass; structured tools 1.0; 0 privacy/secret leaks; 0 tool errors; largest result 23,818 characters on 300-round sessions; page limit and send-once checks 1.0; running sessions answered 1.0 with 0 leaks; exact dates 1.0 in two time zones |
 | store_pg (Postgres + pgvector) | visible sessions identical to dummy-data ground truth for all 20 devs (620 checks); 0 privacy leaks; search on PG matches SQLite (recall@3 1.0, answer agreement 1.0); team cap and event seq hold under concurrent threads and processes; vector search 0 leaks over 6,620 queries with 300 private decoys; search p95 2.8 ms at 3k events; ask p95 33 ms; ~860 inserts/s through Docker |
 | observability (fake Langfuse, no network beyond loopback) | span coverage 1.0 for every hook, extraction, golden question and all 11 MCP tools; 2,045 trace-field checks 1.0; 0 canary leaks in recorded spans and in exported SDK calls / OTLP bodies (10 secret formats × 9 span slots); tool outputs identical under 6 backend-failure modes; collector tracing adds p95 0.2 ms in-process and ~9 ms median per hook process (p95 of 30 process pairs 30-48 ms, mostly Windows process-start jitter; budget 50); a hung Langfuse adds 251 ms (bounded by the 250 ms flush timeout), a refused port 21 ms; MCP added p95 1.7 ms with the real SDK against a hung server; purge recall 1.0 on 1,200 traces with 0 young traces deleted across 9 failure scenarios |
 

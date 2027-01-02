@@ -572,7 +572,12 @@ def run() -> dict:  # noqa: C901 - one linear scenario script
                     "levels": sorted({v for v in _values_of(a.data, "verification") if isinstance(v, str)})}
             calls = _workload(sessions)
             requesters = {c[0] for c in calls} | {"priya", "rohit", "meera"}
-            servers = {r: build_server(store, r, now=REF_NOW) for r in sorted(requesters)}
+
+            def new_servers() -> dict[str, Any]:
+                """Runs whose outputs are compared start fresh: a server sends a decision record once (§11.9)."""
+                return {r: build_server(store, r, now=REF_NOW) for r in sorted(requesters)}
+
+            servers = new_servers()
             baseline = _run_calls(tool, servers, calls)
             for b in baseline:
                 if b["exception"] or b["is_error"]:
@@ -582,7 +587,7 @@ def run() -> dict:  # noqa: C901 - one linear scenario script
             rec_m = obs.RecordingTracer()
             all_recs.append(rec_m)
             obs.set_tracer(rec_m)
-            traced = _run_calls(tool, servers, calls, rec_m)
+            traced = _run_calls(tool, new_servers(), calls, rec_m)
             m_ok = 0
             per_tool = Counter()
             pid = os.getpid()
@@ -748,7 +753,7 @@ def run() -> dict:  # noqa: C901 - one linear scenario script
                     got = []
                 for ref, g in zip(noop_events or [], got):
                     parity.check(ref == g, f"fault {mode}: stored events differ")
-                results = _run_calls(tool, servers, calls)
+                results = _run_calls(tool, new_servers(), calls)
                 for b, r in zip(baseline, results):
                     if r["exception"] or r["is_error"]:
                         errors += 1

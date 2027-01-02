@@ -735,10 +735,30 @@ class PgStore:
         self._note_writes()
         return event
 
-    def get_events(self, session_id: str) -> list[Event]:
-        rows = self._all(f"SELECT {_EV_COLS} FROM events e WHERE e.session_id = %(sid)s ORDER BY e.seq",
-                         {"sid": session_id})
-        return [_event(r) for r in rows]
+    def get_events(self, session_id: str, from_seq: int | None = None, limit: int | None = None) -> list[Event]:
+        """Events by seq: all of them, or at most `limit` starting at `from_seq`."""
+        q = f"SELECT {_EV_COLS} FROM events e WHERE e.session_id = %(sid)s"
+        params: dict[str, Any] = {"sid": session_id}
+        if from_seq is not None:
+            q += " AND e.seq >= %(from_seq)s"
+            params["from_seq"] = from_seq
+        q += " ORDER BY e.seq"
+        if limit is not None:
+            q += " LIMIT %(limit)s"
+            params["limit"] = limit
+        return [_event(r) for r in self._all(q, params)]
+
+    def count_events(self, session_id: str) -> int:
+        return self._one("SELECT count(*) AS n FROM events WHERE session_id = %(sid)s", {"sid": session_id})["n"]
+
+    def event_versions(self, requester: str) -> dict[str, int]:
+        """Per visible session the id of its event with the highest seq (0 without events): changes whenever
+        an event is appended, or the session is deleted and recorded again."""
+        rows = self._all(
+            "SELECT s.id, COALESCE((SELECT e.id FROM events e WHERE e.session_id = s.id "
+            f"ORDER BY e.seq DESC LIMIT 1), 0) AS version FROM sessions s WHERE {self.visible_sql()}",
+            {"requester": requester})
+        return {r["id"]: r["version"] for r in rows}
 
     def last_event(self, session_id: str) -> Event | None:
         row = self._one(f"SELECT {_EV_COLS} FROM events e WHERE e.session_id = %(sid)s ORDER BY e.seq DESC LIMIT 1",
