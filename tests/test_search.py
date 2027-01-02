@@ -577,6 +577,78 @@ def test_running_session_picks_up_new_events_and_the_end(team_store):
     assert "in progress" not in ans.text and ans.data["results"][0]["in_progress"] is False
 
 
+# ------------------------------------------------------------------ the per-session cache (PLAN §11.9)
+def _reads(store, monkeypatch):
+    """Sessions whose events are read from now on; stats() is not allowed any more."""
+    read, real = [], store.get_events
+
+    def get_events(session_id, *args, **kw):
+        read.append(session_id)
+        return real(session_id, *args, **kw)
+
+    monkeypatch.setattr(store, "get_events", get_events)
+    monkeypatch.setattr(store, "stats", lambda: pytest.fail("stats() per query"))
+    return read
+
+
+def test_one_new_event_rereads_only_its_session(team_store, monkeypatch):
+    for i in range(6):
+        _running(team_store, f"s-{i}", dev=("sunil", "rohit")[i % 2])
+    eng = SearchEngine(team_store, now=REF)
+    read = _reads(team_store, monkeypatch)
+    assert len(eng.search("rohit", "zebra quantum deadlock", limit=20)) == 6 and set(read) == {f"s-{i}" for i in range(6)}
+    read.clear()
+    eng.search("rohit", "zebra quantum deadlock")
+    assert read == []
+    team_store.add_event(Event(session_id="s-3", developer_id="rohit", project="PaymentAPI", type=EventType.PROMPT,
+                               content="Also the giraffe importer."))
+    assert [h.session_id for h in eng.search("rohit", "giraffe importer")] == ["s-3"]
+    assert set(read) == {"s-3"}
+
+
+def test_cache_follows_rerecording_titles_and_sharing(team_store, monkeypatch):
+    _running(team_store)
+    eng = SearchEngine(team_store, now=REF)
+    assert eng.search("rohit", "zebra quantum deadlock")
+    # deleted and recorded again with as many events, so the counts are the same
+    team_store.delete_session("s-run", "sunil")
+    _session(team_store, "s-run", "sunil", "PaymentAPI", events=[
+        {**e, "content": e["content"].replace("zebra", "walrus"), "file_path": None} for e in RUNNING])
+    assert eng.search("rohit", "zebra exporter") == []
+    hit = eng.search("rohit", "walrus exporter")[0]
+    assert "walrus" in hit.decision.problem
+    assert eng.search("rohit", "walrus pelican") == []
+    # a title is only filled in later; it changes no event
+    team_store.upsert_session(Session(id="s-run", developer_id="sunil", project="PaymentAPI", title="Pelican rollout"))
+    assert [h.session_id for h in eng.search("rohit", "walrus pelican")] == ["s-run"]
+    read = _reads(team_store, monkeypatch)
+    team_store.set_share("s-run", "private", "sunil")
+    assert eng.search("rohit", "walrus exporter") == []
+    team_store.set_share("s-run", "team", "sunil")
+    assert eng.search("rohit", "walrus exporter") and read == [], "sharing changes who may read it, not its words"
+
+
+def test_a_session_hidden_while_it_is_read_is_not_remembered_as_empty(team_store, monkeypatch):
+    _running(team_store)
+    eng = SearchEngine(team_store, now=REF)
+    with monkeypatch.context() as m:
+        m.setattr(team_store, "can_view", lambda *a: False)  # unshared between two statements of one query
+        assert eng.search("rohit", "zebra quantum deadlock") == []
+    assert eng.search("rohit", "zebra quantum deadlock")
+
+
+def test_cache_memory_is_bounded(team_store, monkeypatch):
+    monkeypatch.setattr(SearchEngine, "CACHE_SPARE", 2)
+    eng = SearchEngine(team_store, now=REF)
+    for i in range(12):
+        _running(team_store, f"s-{i}")
+        assert eng.search("rohit", "zebra quantum deadlock")
+        team_store.delete_session(f"s-{i}", "sunil")
+    _running(team_store)
+    eng.search("rohit", "zebra quantum deadlock")
+    assert len(eng._cache) <= 5 and len(eng._vectors) <= 5
+
+
 def test_never_closed_session_is_not_called_current(team_store):
     _running(team_store, ts="2026-12-18T11:00:00+00:00")
     ans = SearchEngine(team_store, now=REF).ask("rohit", "Has anyone already solved the zebra quantum deadlock?")

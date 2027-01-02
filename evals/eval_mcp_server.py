@@ -22,6 +22,13 @@ live_privacy_leaks     tool results that reveal a running session that is privat
                        project the requester is not in                                          (== 0)
 exact_date_ok          share of questions naming a calendar day, in many spellings and in two time zones,
                        answered with exactly that day's commands (PLAN §11.8)                    (== 1.0)
+page_cap_ok            share of checks on 300-round sessions: reading on by next_seq is refused after 10
+                       pages of one session and 20 over all, without events; the end and the events cited
+                       for the solution and verification open afterwards (PLAN §11.9)            (== 1.0)
+record_resend_ok       share of checks: the decision record comes once, and again when it changed, when asked
+                       for, and after 10 minutes without reading the session                     (== 1.0)
+
+timeline_paging_ok lifts the page cap: it checks that no event is lost between pages, not how many are allowed.
 """
 
 from __future__ import annotations
@@ -30,12 +37,13 @@ import asyncio
 import json
 import os
 import tempfile
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
-from team_memory import dummy_data
+from team_memory import dummy_data, mcp_server
 from team_memory.collector import load_dummy_sessions
 from team_memory.extractor import extract_all, extract_session, heuristic_extract
 from team_memory.mcp_server import build_server
@@ -53,6 +61,8 @@ THRESHOLDS = {
     "live_session_answered": ("==", 1.0),
     "live_privacy_leaks": ("==", 0),
     "exact_date_ok": ("==", 1.0),
+    "page_cap_ok": ("==", 1.0),
+    "record_resend_ok": ("==", 1.0),
 }
 
 # (requester, question, must_contain (all, case-insensitive), must_not_contain)
@@ -210,8 +220,9 @@ async def _run_long(store) -> dict:
         got: list[int] = []
         seq: int | None = 1
         while seq is not None and len(got) <= len(want):
-            page = json.loads(_text(await server.call_tool(
-                "get_session_timeline", {"session_id": sid, "from_seq": seq, "limit": limit})))
+            with mock.patch.multiple(mcp_server, MAX_SESSION_PAGES=10**9, MAX_TOTAL_PAGES=10**9):
+                page = json.loads(_text(await server.call_tool(
+                    "get_session_timeline", {"session_id": sid, "from_seq": seq, "limit": limit})))
             got += [e["seq"] for e in page["events"]]
             if not page["events"]:
                 break
@@ -222,6 +233,72 @@ async def _run_long(store) -> dict:
         if not ok:
             failures.append(f"paging {sid} limit={limit}: {len(got)} of {len(want)} events")
     return {"max_tool_chars": largest, "timeline_paging_ok": pages_ok / pages_total, "failures": failures}
+
+
+async def _run_reading(store) -> dict:
+    """page_cap_ok and record_resend_ok. Expected events come from the stored record and the raw seqs."""
+    failures: list[str] = []
+    checks: dict[str, list[bool]] = {"page_cap_ok": [], "record_resend_ok": []}
+    ids = ["sess-long-1", "sess-long-2", "sess-long-3"]
+    load_dummy_sessions(store, [long_session(sid, "rohit") for sid in ids])
+    for sid in ids:
+        extract_session(store, sid)
+
+    def check(metric: str, ok: bool, what: str) -> None:
+        checks[metric].append(bool(ok))
+        if not ok:
+            failures.append(f"{metric}: {what}")
+
+    def reader():
+        server = build_server(store, "priya", now=dummy_data.REF_NOW)
+
+        async def page(sid: str, from_seq: int = 1, limit: int = 50, **kw) -> dict:
+            return json.loads(_text(await server.call_tool(
+                "get_session_timeline", {"session_id": sid, "from_seq": from_seq, "limit": limit, **kw})))
+        return page
+
+    async def read_on(page, sid: str, limit: int) -> tuple[int, dict]:
+        served, seq = 0, 1
+        while True:
+            out = await page(sid, seq, limit)
+            if out.get("page_limit_reached") or out["next_seq"] is None:
+                return served, out
+            served, seq = served + 1, out["next_seq"]
+
+    for limit in (50, 100):
+        page = reader()
+        for n, sid in enumerate(ids):
+            served, out = await read_on(page, sid, limit)
+            check("page_cap_ok", served == (10, 10, 0)[n] and out.get("page_limit_reached") and out["events"] == [],
+                  f"{sid} limit={limit}: {served} pages, then {str(out)[:200]}")
+            evidence = store.get_decision(sid).evidence
+            for seq in sorted({*evidence["solution"], *evidence["verification"]}):
+                out = await page(sid, seq, 1)
+                check("page_cap_ok", [e["seq"] for e in out["events"]] == [seq], f"{sid} #{seq} does not open")
+            last = store.get_events(sid)[-1].seq
+            out = await page(sid, last - 9, 10)
+            check("page_cap_ok", out["events"] and out["events"][-1]["seq"] == last, f"the end of {sid} does not open")
+            out = await page(sid, last // 2, 15)
+            check("page_cap_ok", out.get("page_limit_reached"), f"the middle of {sid} opens past the cap")
+
+    real, ahead = time.monotonic, [0.0]
+    with mock.patch.object(mcp_server.time, "monotonic", lambda: real() + ahead[0]):
+        page, sid = reader(), ids[0]
+
+        async def sent(expected: bool, what: str, **kw) -> None:
+            out = await page(sid, 1, 5, **kw)
+            check("record_resend_ok", bool(out.get("decision")) == expected and ("decision_note" in out) != expected, what)
+
+        await sent(True, "not on the first page")
+        await sent(False, "sent twice")
+        await sent(True, "not sent when asked for", include_decision=True)
+        await sent(False, "sent again after it was asked for")
+        store.upsert_decision(replace(store.get_decision(sid), solution="Rewritten after the session."))
+        await sent(True, "a changed record is not sent")
+        await sent(False, "a changed record is sent twice")
+        ahead[0] += 601
+        await sent(True, "not sent again after 10 minutes")
+    return {**{k: sum(v) / len(v) for k, v in checks.items()}, "failures": failures}
 
 
 # (tool, args): each must find the running session
@@ -338,7 +415,8 @@ def run() -> dict:
             result = asyncio.run(_run(server, store))
         finally:
             store.close()
-        for name, fn in (("long.db", _run_long), ("live.db", _run_live), ("dates.db", _run_dates)):
+        for name, fn in (("long.db", _run_long), ("live.db", _run_live), ("dates.db", _run_dates),
+                         ("reading.db", _run_reading)):
             part = _with_store(tmp, name, fn)
             result["failures"] += part.pop("failures")
             result.update(part)

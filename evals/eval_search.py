@@ -29,6 +29,9 @@ verification_honesty  entries with a ``verification`` level: the answer contains
                                                                                           (== 1.0)
 p95_latency_ms        95th percentile of ``ask`` wall time over all entries (cold caches
                       included)                                                           (<= 200)
+cache_equals_fresh    after each change to the store (events added, sharing, unsharing, deleting, recording
+                      again), the share of questions a long-lived engine answers exactly like a new one. A
+                      change that alters no answer counts as a miss: it would test nothing.   (== 1.0)
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from pathlib import Path
 from team_memory import dummy_data
 from team_memory.collector import load_dummy_sessions
 from team_memory.extractor import extract_all
+from team_memory.models import Event, EventType, Session
 from team_memory.search import SearchEngine, evidence_verification_text, verification_text
 from team_memory.store import Store, StoreAPI
 
@@ -53,6 +57,7 @@ THRESHOLDS = {
     "privacy_leaks": ("==", 0),
     "verification_honesty": ("==", 1.0),
     "p95_latency_ms": ("<=", 200),
+    "cache_equals_fresh": ("==", 1.0),
 }
 
 _DISHONEST = "verified by passing tests"
@@ -161,12 +166,78 @@ def evaluate(store: StoreAPI, answers: dict[str, list[str]] | None = None) -> di
     }
 
 
+_CACHE_ASKS = [(who, q) for who in ("priya", "rohit", "kavya") for q in (
+    "Has anyone already solved the walrus exporter deadlock?", "How did Rohit fix the walrus exporter?",
+    "Why did we choose the walrus lock?", "walrus pelican", "Has anyone already solved the database connection timeout?",
+    "What did Rohit try before fixing the database timeout?", "Who edited app/walrus.py?")]
+
+
+def _answers(engine: SearchEngine) -> list:
+    out = []
+    for who, question in _CACHE_ASKS:
+        ans = engine.ask(who, question)
+        out.append((ans.intent, ans.text, ans.sessions, ans.data,
+                    engine.search(who, question, limit=20), engine.problem_history(who, question),
+                    engine.decision_history(who, question)))
+    return out
+
+
+def cache_equals_fresh(store: StoreAPI) -> dict:
+    sid, dev, project = "sess-rohit-walrus", "rohit", "PaymentAPI"
+
+    def record(word: str, title: str = "") -> None:
+        store.upsert_session(Session(id=sid, developer_id=dev, project=project, share="team", title=title,
+                                     started_at="2026-12-21T09:00:00+00:00"))
+        add(EventType.PROMPT, f"The {word} exporter deadlocks. Use a queue or a lock?")
+        add(EventType.FILE_EDIT, "+ lock", file_path="app/walrus.py", status="ok")
+        add(EventType.TEST_RUN, "1 passed", command="pytest", status="ok")
+        add(EventType.ASSISTANT, f"I recommend the {word} lock.")
+
+    def add(etype: str, content: str, **kw) -> None:
+        store.add_event(Event(session_id=sid, developer_id=dev, project=project, type=etype, content=content,
+                              ts="2026-12-21T09:05:00+00:00", **kw))
+
+    changes = [
+        ("record", lambda: record("walrus")),
+        ("add events", lambda: (add(EventType.FILE_EDIT, "+ x", file_path="app/walrus.py", status="ok"),
+                                add(EventType.TEST_RUN, "1 failed", command="pytest", status="failed"))),
+        ("unshare", lambda: store.set_share(sid, "private", dev)),
+        ("add events while private", lambda: add(EventType.PROMPT, "The pelican importer waits for the walrus lock.")),
+        ("share", lambda: store.set_share(sid, "team", dev)),
+        ("store its record", lambda: extract_all(store)),
+        ("delete", lambda: store.delete_session(sid, dev)),
+        ("record again", lambda: record("walrus", "Pelican rollout")),
+        ("delete and record other words", lambda: (store.delete_session(sid, dev), record("heron", "Pelican rollout"))),
+        ("unshare another", lambda: store.set_share("sess-rohit-db-timeout", "private", "rohit")),
+        ("close", lambda: store.upsert_session(Session(id=sid, developer_id=dev, project=project,
+                                                       ended_at="2026-12-21T09:30:00+00:00"))),
+    ]
+    failures: list[str] = []
+    same = total = 0
+    engine = SearchEngine(store, now=dummy_data.REF_NOW)
+    before = _answers(engine)
+    for name, change in changes:
+        change()
+        got, want = _answers(engine), _answers(SearchEngine(store, now=dummy_data.REF_NOW))
+        total += len(want) + 1
+        same += sum(a == b for a, b in zip(got, want)) + (want != before)
+        failures += [f"after {name!r}: {ask} differs from a new engine" for ask, a, b in zip(_CACHE_ASKS, got, want)
+                     if a != b]
+        if want == before:
+            failures.append(f"{name!r} changed no answer")
+        before = want
+    return {"cache_equals_fresh": same / total, "failures": failures}
+
+
 def run() -> dict:
     with tempfile.TemporaryDirectory() as tmp:
         store = Store(Path(tmp) / "eval.db")
         try:
             load_dummy_sessions(store)
             extract_all(store)
-            return evaluate(store)
+            result = evaluate(store)
+            part = cache_equals_fresh(store)
+            result["failures"] += part.pop("failures")
+            return {**result, **part}
         finally:
             store.close()

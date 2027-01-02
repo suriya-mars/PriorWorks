@@ -31,6 +31,8 @@ __all__ = [
     "test_decision_upsert_and_search",
     "test_query_events_filters",
     "test_last_event",
+    "test_get_events_page_and_count",
+    "test_event_versions",
     "test_all_session_ids_order",
     "test_list_ordering_is_deterministic",
     "test_index_counts_track_writes",
@@ -70,7 +72,7 @@ __all__ = [
 ]
 
 SQLITE_ONLY = {"test_wal_file_store", "test_fts_query_is_safe", "test_sqlite_migrates_embedding_columns",
-               "test_sqlite_embedding_dim_change"}
+               "test_sqlite_embedding_dim_change", "test_event_versions_uses_the_seq_index"}
 
 
 def _session(store, sid, dev, project="PaymentAPI", share="team", started_at=None):
@@ -290,6 +292,49 @@ def test_last_event(team_store):
     team_store.add_event(Event("s", "rohit", "PaymentAPI", EventType.ASSISTANT, "two"))
     last = team_store.last_event("s")
     assert (last.seq, last.type, last.content) == (2, EventType.ASSISTANT, "two")
+
+
+def _prompts(store, sid, n, dev="rohit", project="PaymentAPI"):
+    return [store.add_event(Event(sid, dev, project, EventType.PROMPT, f"event {i}")) for i in range(n)]
+
+
+def test_get_events_page_and_count(team_store):
+    _session(team_store, "s", "rohit")
+    _session(team_store, "other", "rohit")
+    assert team_store.count_events("s") == 0 == team_store.count_events("unknown")
+    _prompts(team_store, "s", 5)
+    _prompts(team_store, "other", 2)
+
+    def seqs(*args, **kw):
+        return [e.seq for e in team_store.get_events("s", *args, **kw)]
+
+    assert seqs() == [1, 2, 3, 4, 5] and team_store.count_events("s") == 5
+    assert seqs(from_seq=3) == [3, 4, 5] and seqs(limit=2) == [1, 2] and seqs(2, 3) == [2, 3, 4]
+    assert seqs(6, 3) == [] == seqs(1, 0) and seqs(-4, 1) == [1]
+    assert team_store.get_events("s", 4, 1) == team_store.get_events("s")[3:4]
+
+
+def test_event_versions(team_store):
+    _session(team_store, "shared", "rohit")
+    _session(team_store, "private", "rohit", share="private")
+    _session(team_store, "elsewhere", "kavya", project="DataPipeline")
+    assert team_store.event_versions("rohit") == {"shared": 0, "private": 0}
+    first = _prompts(team_store, "shared", 3)
+    hidden = _prompts(team_store, "private", 1)
+    assert team_store.event_versions("rohit") == {"shared": first[-1].id, "private": hidden[-1].id}
+    assert team_store.event_versions("priya") == {"shared": first[-1].id}  # never another's private session
+    assert team_store.event_versions(None) == {} == team_store.event_versions("nobody")
+    # the event with the highest seq, which is not always the newest id
+    team_store.add_event(Event("shared", "rohit", "PaymentAPI", EventType.PROMPT, "x", seq=10))
+    top = team_store.event_versions("priya")["shared"]
+    team_store.add_event(Event("shared", "rohit", "PaymentAPI", EventType.PROMPT, "x", seq=7))
+    assert team_store.event_versions("priya")["shared"] == top
+    # recorded again with the same number of events: a new version
+    team_store.delete_session("shared", "rohit")
+    assert "shared" not in team_store.event_versions("priya")
+    _session(team_store, "shared", "rohit")
+    again = _prompts(team_store, "shared", 3)
+    assert team_store.event_versions("priya")["shared"] == again[-1].id > top
 
 
 def test_all_session_ids_order(team_store):
@@ -730,6 +775,16 @@ def test_concurrent_resolve_never_loses_the_newest(store, store_factory):
 def test_fts_query_is_safe():
     assert fts_query(['he said "drop" OR (x']) == '"he" OR "said" OR "drop" OR "or"'
     assert fts_query([]) == ""
+
+
+def test_event_versions_uses_the_seq_index(team_store):
+    seen = []
+    team_store.conn.set_trace_callback(seen.append)
+    team_store.event_versions("priya")
+    team_store.conn.set_trace_callback(None)
+    plan = [r["detail"] for r in team_store.conn.execute("EXPLAIN QUERY PLAN " + seen[-1])]
+    assert any("SEARCH e USING" in d and "session_id=?" in d for d in plan), plan
+    assert not any(d.startswith("SCAN e") or "TEMP B-TREE" in d for d in plan), plan
 
 
 def test_wal_file_store(tmp_path):

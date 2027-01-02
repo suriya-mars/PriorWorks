@@ -43,6 +43,9 @@ the fly from its events (never stored), so "nothing found" means that nothing ma
 ``live=True`` is labelled as in progress wherever it is shown. Long records and activity lists are capped
 in the answer text, always saying how much is not shown.
 
+Words and on-the-fly records are cached per session under the version they were built from (id of the newest
+event, title), so a new event costs re-reading that session only (PLAN §11.9).
+
 Days and displayed times are in the team's time zone (TEAM_MEMORY_TIMEZONE, PLAN §11.8); JSON data stays in UTC.
 """
 
@@ -485,6 +488,14 @@ class _Candidate:
     events: list[tuple[Event, float]] = field(default_factory=list)
 
 
+@dataclass
+class _Cached:
+    """What was computed from one session's events."""
+    version: tuple[int, str]               # (StoreAPI.event_versions value, session title)
+    tokens: set[str] | None = None
+    record: DecisionRecord | None = None   # built on the fly
+
+
 # ------------------------------------------------------------------------------ tracing
 def _session_ids(items: Iterable[Any]) -> list[str]:
     out: list[str] = []
@@ -550,32 +561,37 @@ class SearchEngine:
     MIN_COVERAGE_FILTERED = 0.34
     SYNONYM_CREDIT = 0.6
     RRF_K = 60
+    CACHE_SPARE = 1000  # cached entries kept beyond twice the visible sessions
 
     def __init__(self, store: StoreAPI, now: datetime | None = None):
         self.store = store
         self._now = now
         self.tz = config.team_timezone()
-        self._version: tuple | None = None
-        self._event_tokens: dict[str, set[str]] = {}
+        self._cache: dict[str, _Cached] = {}  # by session id; read only after a visibility check
         self._text_tokens: dict[str, set[str]] = {}
         self._vectors: dict[str, dict[int, float]] = {}
-        self._built: dict[str, DecisionRecord] = {}  # on-the-fly records; read only after a visibility check
 
     # ---------------------------------------------------------------- basics
     @property
     def now(self) -> datetime:
         return self._now or datetime.now(timezone.utc)
 
-    def _refresh_cache(self) -> None:
-        stats = self.store.stats()
-        version = (stats["sessions"], stats["events"], stats["decisions"])
-        if version != self._version:
-            self._version = version
-            self._event_tokens.clear()
-            self._built.clear()
-            if len(self._text_tokens) > 5000:
-                self._text_tokens.clear()
-                self._vectors.clear()
+    def _cached(self, session: Session, version: int) -> _Cached:
+        """The cache entry of a *visible* session. `version` must have been read before its events."""
+        key = (version, session.title)
+        entry = self._cache.get(session.id)
+        if entry is None or entry.version != key:
+            entry = self._cache[session.id] = _Cached(key)
+        return entry
+
+    def _trim_cache(self, visible: list[Session]) -> None:
+        limit = 2 * len(visible) + self.CACHE_SPARE
+        if len(self._cache) > limit:
+            ids = {s.id for s in visible}
+            self._cache = {sid: entry for sid, entry in self._cache.items() if sid in ids}
+        if max(len(self._text_tokens), len(self._vectors)) > limit:
+            self._text_tokens.clear()
+            self._vectors.clear()
 
     def _resolve(self, developer: str | Developer | None) -> Developer | None:
         if developer is None:
@@ -598,18 +614,18 @@ class SearchEngine:
         session = self.store.get_session(session_id)
         if session is None:
             return None
-        self._refresh_cache()
-        return self._build_record(requester, session)
+        last = self.store.last_event(session_id)  # its id is this session's entry in event_versions()
+        return self._build_record(requester, session, last.id if last else 0)  # type: ignore[arg-type]
 
-    def _build_record(self, requester: str, session: Session) -> DecisionRecord | None:
+    def _build_record(self, requester: str, session: Session, version: int) -> DecisionRecord | None:
         """Rules-only record of a *visible* session that has no stored one yet. Never stored."""
-        rec = self._built.get(session.id)
-        if rec is None:
+        entry = self._cached(session, version)
+        if entry.record is None:
             events = self._events_for(requester, session.id)  # visibility-checked
             if not events:
                 return None
-            rec = self._built[session.id] = heuristic_extract(session, events)
-        return replace(rec, live=session.ended_at is None)
+            entry.record = heuristic_extract(session, events)
+        return replace(entry.record, live=session.ended_at is None)
 
     def last_update(self, requester: str, rec: DecisionRecord) -> str:
         """When the session last recorded anything (UTC ISO); the record's own time if it has no events."""
@@ -665,15 +681,18 @@ class SearchEngine:
             self._vectors[text] = vec
         return vec
 
-    def _session_tokens(self, requester: str, session: Session, decision: DecisionRecord | None) -> set[str]:
+    def _session_tokens(self, requester: str, session: Session, version: int,
+                        decision: DecisionRecord | None) -> set[str]:
         """Token set of a *visible* session: event text + title + decision record text."""
-        toks = self._event_tokens.get(session.id)
+        entry = self._cached(session, version)
+        toks = entry.tokens
         if toks is None:
-            toks = set()
-            for e in self._events_for(requester, session.id):
+            events = self._events_for(requester, session.id) if version else []
+            toks = _token_set(session.title)
+            for e in events:
                 toks |= _token_set(" ".join(p for p in (e.content, e.command, e.file_path) if p))
-            toks |= _token_set(session.title)
-            self._event_tokens[session.id] = toks
+            if events or not version:  # else it was unshared or deleted just now: nothing to remember
+                entry.tokens = toks
         if decision is not None:
             return toks | self._tokens_of_text(decision.search_text())
         return toks
@@ -717,7 +736,6 @@ class SearchEngine:
     def _rank_impl(self, requester: str, query: str, developer_id: str | None, project: str | None,
                    exclude: Iterable[str], min_coverage: float | None, mode: str | None,
                    info: dict[str, Any] | None) -> list[_Candidate]:
-        self._refresh_cache()
         terms = self._query_terms(query, exclude)
         if info is not None:
             # a secret in the query splits into harmless-looking words ("hunter2pass", "pa55word") that no
@@ -737,8 +755,11 @@ class SearchEngine:
             info["visible_sessions"] = len(visible)
         if not visible:
             return []
+        self._trim_cache(visible)
+        versions = self.store.event_versions(requester)  # before any event is read
         decisions = {d.session_id: d for d in self.store.list_decisions(requester)}
-        tokens = {s.id: self._session_tokens(requester, s, decisions.get(s.id)) for s in visible}
+        tokens = {s.id: self._session_tokens(requester, s, versions.get(s.id, 0), decisions.get(s.id))
+                  for s in visible}
         in_scope = {
             s.id: s for s in visible
             if (developer_id is None or s.developer_id == developer_id) and (project is None or s.project == project)
@@ -777,7 +798,7 @@ class SearchEngine:
         built = 0
         for sid, s in in_scope.items():
             if sid not in decisions and coverage(sid) >= min_coverage:
-                rec = self._build_record(requester, s)
+                rec = self._build_record(requester, s, versions.get(sid, 0))
                 if rec is not None:
                     decisions[sid] = rec
                     built += 1

@@ -202,8 +202,8 @@ class StoreAPI(Protocol):
 
     Every read of developer activity takes a `requester` and applies the backend's
     `visible_sql()` inside the same SQL statement. The single-row getters (`get_session`,
-    `get_events`, `get_decision`, `last_event`) are unfiltered: callers gate them with
-    `can_view`. `all_session_ids`, `index_counts`, `stats` and the embedding jobs are backend
+    `get_events`, `count_events`, `get_decision`, `last_event`) are unfiltered: callers gate them
+    with `can_view`. `all_session_ids`, `index_counts`, `stats` and the embedding jobs are backend
     jobs and are never exposed to users.
     """
 
@@ -241,7 +241,10 @@ class StoreAPI(Protocol):
 
     # events
     def add_event(self, event: Event) -> Event: ...
-    def get_events(self, session_id: str) -> list[Event]: ...
+    def get_events(self, session_id: str, from_seq: int | None = None,
+                   limit: int | None = None) -> list[Event]: ...
+    def count_events(self, session_id: str) -> int: ...
+    def event_versions(self, requester: str) -> dict[str, int]: ...
     def last_event(self, session_id: str) -> Event | None: ...
     def query_events(self, requester: str, developer_id: str | None = None, project: str | None = None,
                      types: Iterable[str] | None = None, since: str | None = None, until: str | None = None,
@@ -714,9 +717,28 @@ class Store:
             c.execute("INSERT INTO events_fts (text, event_id) VALUES (?, ?)", (event_fts_text(event), event.id))
         return event
 
-    def get_events(self, session_id: str) -> list[Event]:
-        rows = self._all("SELECT * FROM events WHERE session_id = ? ORDER BY seq", (session_id,))
-        return [_row_to_event(r) for r in rows]
+    def get_events(self, session_id: str, from_seq: int | None = None, limit: int | None = None) -> list[Event]:
+        """Events by seq: all of them, or at most `limit` starting at `from_seq`."""
+        sql, params = "SELECT * FROM events WHERE session_id = :sid", {"sid": session_id}
+        if from_seq is not None:
+            sql += " AND seq >= :from_seq"
+            params["from_seq"] = from_seq
+        sql += " ORDER BY seq"
+        if limit is not None:
+            sql += " LIMIT :limit"
+            params["limit"] = limit
+        return [_row_to_event(r) for r in self._all(sql, params)]
+
+    def count_events(self, session_id: str) -> int:
+        return self._one("SELECT COUNT(*) FROM events WHERE session_id = ?", (session_id,))[0]
+
+    def event_versions(self, requester: str) -> dict[str, int]:
+        """Per visible session the id of its event with the highest seq (0 without events): changes whenever
+        an event is appended, or the session is deleted and recorded again."""
+        rows = self._all(
+            "SELECT s.id, COALESCE((SELECT e.id FROM events e WHERE e.session_id = s.id "
+            f"ORDER BY e.seq DESC LIMIT 1), 0) FROM sessions s WHERE {self.visible_sql()}", {"requester": requester})
+        return {r[0]: r[1] for r in rows}
 
     def last_event(self, session_id: str) -> Event | None:
         row = self._one("SELECT * FROM events WHERE session_id = ? ORDER BY seq DESC LIMIT 1", (session_id,))
